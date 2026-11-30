@@ -308,12 +308,13 @@ function extractUnstructuredObservationText(content: string): string | null {
     return null;
   }
 
-  const stripped = content
+  const text = content
     .replace(
       /<(type|title|subtitle|narrative|facts|concepts|files_read|files_modified)(?:\s*\/>|>[\s\S]*?<\/\1>)/gi,
       ' '
     )
-    .replace(/<[^>]+>/g, ' ')
+    .replace(/<[^>]+>/g, ' ');
+  const stripped = decodeXmlReferences(text)
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map(line => line.trim())

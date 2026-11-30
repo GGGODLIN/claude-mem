@@ -93,7 +93,7 @@ function buildSearchQuery(query: string): { words: string; symbols: Array<{ lite
     .join(' ');
   // unicode61 keeps compatibility characters in stored documents. Match each
   // indexed word in its original or normalized form independently.
-  const tokens = query.match(/[\p{L}\p{N}\p{S}_][\p{L}\p{N}\p{M}\p{S}_]*/gu) ?? [];
+  const tokens = query.match(/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_]*|\p{S}/gu) ?? [];
   const words = tokens.filter(token => tokenQuery(token)).map(token => {
     const alternatives = [...new Set([token, token.normalize('NFKC')].map(tokenQuery).filter(Boolean))];
     return alternatives.length > 1

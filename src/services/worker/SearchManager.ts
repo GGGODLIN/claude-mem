@@ -580,6 +580,9 @@ export class SearchManager {
 
   async search(args: any, telemetryOut?: SearchTelemetryEnvelope): Promise<any> {
     const normalized = this.normalizeParams(args);
+    if (typeof normalized.query === 'string' && !normalized.query.trim()) {
+      normalized.query = undefined;
+    }
     const { query, type, obs_type, concepts, files, format, ...options } = normalized;
     const requestedProjects = options.projects;
     // Gate P2-5: every key the requested projects are stored under, so a
@@ -609,7 +612,7 @@ export class SearchManager {
     const { category, effectiveObsType } = this.resolveTypeFilters(type, obs_type);
     assertSearchHasQueryOrFilter({
       query,
-      project: options.project ?? options.projects?.[0],
+      projects: projectReadKeys,
       platformSource: options.platformSource,
       dateRange: options.dateRange,
       obsType: effectiveObsType,

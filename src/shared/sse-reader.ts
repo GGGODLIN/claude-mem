@@ -91,6 +91,7 @@ export async function* readSseEvents(
   const decoder = new TextDecoder();
   let pendingLineParts: Uint8Array[] = [];
   let pendingLineBytes = 0;
+  let isCommentLine = false;
   let skipLeadingLF = false;
   let eventBytes = 0;
   let eventName: string | null = null;
@@ -112,10 +113,6 @@ export async function* readSseEvents(
       eventName = null; eventId = undefined; dataLines = null; eventBytes = 0;
       return dispatched;
     }
-    if (lineBytes[0] === COLON) {
-      options.onActivity?.();
-      return null;
-    }
     assertWithinCap(lineBytes.length);
     eventBytes += lineBytes.length;
     const line = decoder.decode(lineBytes);
@@ -130,7 +127,6 @@ export async function* readSseEvents(
   };
 
   for await (const chunk of iterateByteStream(source)) {
-    const ready: SseEvent[] = [];
     let lineStart = 0;
     for (let index = 0; index < chunk.length; index++) {
       const byte = chunk[index];
@@ -138,25 +134,31 @@ export async function* readSseEvents(
         skipLeadingLF = false;
         if (byte === LF) { lineStart = index + 1; continue; }
       }
+      if (byte === COLON && index === lineStart && pendingLineBytes === 0) isCommentLine = true;
       if (byte !== CR && byte !== LF) continue;
-      pendingLineParts.push(chunk.subarray(lineStart, index));
-      const lineBytes = concatBytes(pendingLineParts, pendingLineBytes + (index - lineStart));
-      pendingLineParts = [];
-      pendingLineBytes = 0;
-      const dispatched = handleLine(lineBytes);
-      if (dispatched) ready.push(dispatched);
+      let dispatched: SseEvent | null = null;
+      if (isCommentLine) {
+        isCommentLine = false;
+        options.onActivity?.();
+      } else {
+        pendingLineParts.push(chunk.subarray(lineStart, index));
+        const lineBytes = concatBytes(pendingLineParts, pendingLineBytes + (index - lineStart));
+        pendingLineParts = [];
+        pendingLineBytes = 0;
+        dispatched = handleLine(lineBytes);
+      }
       skipLeadingLF = byte === CR;
       lineStart = index + 1;
+      if (dispatched) {
+        if (options.terminalEventNames?.includes(dispatched.event)) sawTerminalEvent = true;
+        yield dispatched;
+      }
     }
-    if (lineStart < chunk.length) {
+    if (!isCommentLine && lineStart < chunk.length) {
       const tail = chunk.slice(lineStart);
       pendingLineParts.push(tail);
       pendingLineBytes += tail.length;
       assertWithinCap(pendingLineBytes);
-    }
-    for (const event of ready) {
-      if (options.terminalEventNames?.includes(event.event)) sawTerminalEvent = true;
-      yield event;
     }
   }
 

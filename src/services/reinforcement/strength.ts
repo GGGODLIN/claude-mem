@@ -32,14 +32,18 @@ export function ageDays(dateISO: string, today: Date): number {
 
 /**
  * Parse the JSON-encoded `reinforcement_dates` column into a list of ISO date
- * strings. Tolerant of null / malformed values: returns [].
+ * strings, ignoring malformed entries.
  */
 export function parseReinforcementDates(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((d): d is string => typeof d === 'string' && d.length > 0);
+    return parsed.filter((d): d is string => {
+      if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+      const day = new Date(d);
+      return Number.isFinite(day.getTime()) && isoDay(day) === d;
+    });
   } catch {
     // [ANTI-PATTERN IGNORED]: a hand-edited or corrupt column must not break ranking; an unreadable history ranks as no reinforcement.
     return [];

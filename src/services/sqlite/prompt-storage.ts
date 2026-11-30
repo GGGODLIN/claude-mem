@@ -7,9 +7,8 @@ export const MAX_STORED_PROMPT_CHARS = 4000;
 export const MEDIA_PROMPT_PLACEHOLDER = '[media prompt]';
 
 export function normalizeStoredPromptText(promptText: string): string {
-  const trimmedRawPrompt = promptText.trim();
   const strippedPrompt = stripMemoryTags(promptText).trim();
-  const preferredPrompt = strippedPrompt || trimmedRawPrompt;
+  const preferredPrompt = strippedPrompt || (promptText.trim() ? MEDIA_PROMPT_PLACEHOLDER : '');
 
   if (preferredPrompt.length <= MAX_STORED_PROMPT_CHARS) {
     return preferredPrompt;

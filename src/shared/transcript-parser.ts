@@ -150,8 +150,8 @@ function scanTranscriptBackward<T>(
 }
 
 /**
- * Yield parsed JSONL entries from the last line to the first. Blank lines and
- * lines that fail to parse are skipped so callers only ever see objects.
+ * Yield parsed JSONL records from the last line to the first. Blank, malformed,
+ * and non-record lines are skipped so callers only ever see objects.
  */
 function* parseJsonlLinesBackward(content: string): Generator<any> {
   const lines = content.split('\n');
@@ -170,6 +170,7 @@ function* parseJsonlLinesBackward(content: string): Generator<any> {
       // flood the log with noise for a documented, tolerated condition.
       continue;
     }
+    if (line === null || typeof line !== 'object' || Array.isArray(line)) continue;
     yield line;
   }
 }
@@ -385,7 +386,6 @@ export function findLastMessageInJsonl(
   role: 'user' | 'assistant',
   stripSystemReminders: boolean
 ): LastMessageHit {
-  let foundMatchingRole = false;
   let lastEmptyText: string | null = null;
   let lastEmptyKind: 'synthesized' | 'blank' = 'blank';
 
@@ -396,7 +396,6 @@ export function findLastMessageInJsonl(
       : undefined;
     const lineRole = kimiRole ?? antigravityRole ?? line.type ?? line.role;
     if (lineRole !== role) continue;
-    foundMatchingRole = true;
 
     let text: string;
     let msgContent: unknown;
@@ -443,10 +442,10 @@ export function findLastMessageInJsonl(
     }
   }
 
-  if (!foundMatchingRole) {
+  if (lastEmptyText === null) {
     return { kind: 'none', text: '' };
   }
-  return { kind: lastEmptyKind, text: lastEmptyText ?? '' };
+  return { kind: lastEmptyKind, text: lastEmptyText };
 }
 
 /**

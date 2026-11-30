@@ -12,8 +12,10 @@ const TAG_NAMES = [
 ] as const;
 type TagName = (typeof TAG_NAMES)[number];
 
+const PRIVATE_TAG_OPEN = '<(private)\\b[^>]*>';
+const PRIVATE_TAG_REGEX = new RegExp(`${PRIVATE_TAG_OPEN}|</private>`, 'g');
 const STRIP_REGEX = new RegExp(
-  `<(${TAG_NAMES.join('|')})\\b[^>]*>[\\s\\S]*?</\\1>`,
+  `${PRIVATE_TAG_OPEN}|<(${TAG_NAMES.slice(1).join('|')})\\b[^>]*>[\\s\\S]*?</\\2>`,
   'g'
 );
 
@@ -26,14 +28,53 @@ export function stripTags(input: string): { stripped: string; counts: Record<Tag
     TAG_NAMES.map(name => [name, 0])
   ) as Record<TagName, number>;
 
-  STRIP_REGEX.lastIndex = 0; 
+  // Pair private tags first so an inner close cannot end an outer block.
+  const privateSpans: { start: number; end: number }[] = [];
+  let depth = 0;
+  let privateStart = 0;
+  let lastCloseEnd = 0;
+  for (const tag of input.matchAll(PRIVATE_TAG_REGEX)) {
+    if (tag[1]) {
+      if (depth === 0) privateStart = tag.index;
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      lastCloseEnd = tag.index + tag[0].length;
+      if (depth === 0) privateSpans.push({ start: privateStart, end: lastCloseEnd });
+    }
+  }
+  if (depth > 0 && lastCloseEnd > privateStart) {
+    privateSpans.push({ start: privateStart, end: lastCloseEnd });
+  }
 
+  STRIP_REGEX.lastIndex = 0;
   let total = 0;
-  const stripped = input.replace(STRIP_REGEX, (_, name: TagName) => {
-    counts[name] = (counts[name] ?? 0) + 1;
+  let cursor = 0;
+  let privateIndex = 0;
+  let stripped = '';
+  let match;
+  while ((match = STRIP_REGEX.exec(input)) !== null) {
+    let end = STRIP_REGEX.lastIndex;
+    if (match[1]) {
+      const span = privateSpans[privateIndex];
+      if (span?.start !== match.index) continue;
+      end = span.end;
+    }
+
+    // An earlier tag can consume a private opening while leaving its tail behind.
+    while (privateIndex < privateSpans.length && privateSpans[privateIndex].start < end) {
+      end = Math.max(end, privateSpans[privateIndex].end);
+      privateIndex += 1;
+    }
+
+    const name = (match[1] ?? match[2]) as TagName;
+    counts[name] += 1;
     total += 1;
-    return '';
-  });
+    stripped += input.slice(cursor, match.index);
+    cursor = end;
+    STRIP_REGEX.lastIndex = end;
+  }
+  stripped += input.slice(cursor);
 
   if (total > MAX_TAG_COUNT) {
     logger.warn('SYSTEM', 'tag count exceeds limit', undefined, {

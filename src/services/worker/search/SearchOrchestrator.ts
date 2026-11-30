@@ -61,7 +61,8 @@ function isPresent(value: unknown): boolean {
 export function assertSearchHasQueryOrFilter(input: SearchRequestInput): void {
   const hasDateRange = !!input.dateRange && (isPresent(input.dateRange.start) || isPresent(input.dateRange.end));
   const hasFilter = hasDateRange
-    || [input.project, input.projects, input.platformSource, input.obsType, input.concepts, input.files].some(isPresent);
+    || projectReadKeysFor(null, input.project, input.projects).length > 0
+    || [input.platformSource, input.obsType, input.concepts, input.files].some(isPresent);
   if (!isPresent(input.query) && !hasFilter) {
     throw new AppError('Either query or filters required for search', 400, 'INVALID_SEARCH_REQUEST');
   }
@@ -87,6 +88,9 @@ export class SearchOrchestrator {
 
   async search(args: any): Promise<StrategySearchResult> {
     const options = this.normalizeParams(args);
+    if (typeof options.query === 'string' && !options.query.trim()) {
+      options.query = undefined;
+    }
     assertSearchHasQueryOrFilter(options);
 
     return await this.executeWithFallback(options);

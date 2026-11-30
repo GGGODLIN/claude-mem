@@ -141,6 +141,7 @@
     "bullmq": "^5.76.6",
     "dompurify": "^3.4.9",
     "express": "^5.2.1",
+    "fast-check": "^4.11.0",
     "ioredis": "^5.10.1",
     "pg": "^8.20.0",
     "posthog-node": "^5.36.15",
