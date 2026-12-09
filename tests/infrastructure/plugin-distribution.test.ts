@@ -89,6 +89,23 @@ describe('Plugin Distribution - Skills', () => {
     expect(names).toEqual(['mem-search']);
   });
 
+  it('stages My Work instructions and scripts without exposing their skills', () => {
+    const sandbox = mkdtempSync(path.join(tmpdir(), 'claude-mem-fork-stage-'));
+    try {
+      const staged = path.join(sandbox, 'plugin');
+      const result = spawnSync('node', ['scripts/stage-fork-plugin.mjs', staged], { cwd: projectRoot, encoding: 'utf8' });
+      expect(result.status, result.stderr).toBe(0);
+      const skills = path.join(staged, 'skills');
+      expect(readdirSync(skills).filter(name => existsSync(path.join(skills, name, 'SKILL.md')))).toEqual(['mem-search']);
+      for (const [name, script] of [['owner-goals', 'save_goals.py'], ['request-progress', 'request-groups.mjs']]) {
+        expect(readFileSync(path.join(skills, name, 'runtime-instructions.md'), 'utf8')).toContain(`name: ${name}`);
+        expect(existsSync(path.join(skills, name, 'scripts', script))).toBe(true);
+      }
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('should have valid YAML frontmatter with name and description', () => {
     const content = readFileSync(skillPath, 'utf-8');
 

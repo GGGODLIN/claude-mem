@@ -1,6 +1,6 @@
 /**
- * Bundled skills that claude-mem itself reads from the installed plugin at
- * runtime, so CLAUDE_MEM_SKILLS_DISABLED must never move them out of skills/.
+ * Bundled skill directories that claude-mem reads at runtime, so
+ * CLAUDE_MEM_SKILLS_DISABLED must never move them out of skills/.
  * Every runtime reader of plugin/skills/<name> takes its name from here.
  *
  * - mem-search: /api/instructions (Server.ts) and the Codex marketplace's

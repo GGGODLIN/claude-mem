@@ -328,11 +328,14 @@ export interface RefreshTaskOptions {
 
 function skillPaths(pluginRoot: string) {
   const skills = join(pluginRoot, 'skills');
+  const requestProgress = join(skills, RUNTIME_SKILLS.requestProgress);
+  const ownerGoals = join(skills, RUNTIME_SKILLS.ownerGoals);
+  // Keep these beside their scripts without registering them as Claude Code skills.
   return {
-    requestProgressSkill: join(skills, RUNTIME_SKILLS.requestProgress, 'SKILL.md'),
-    ownerGoalsSkill: join(skills, RUNTIME_SKILLS.ownerGoals, 'SKILL.md'),
-    cli: join(skills, RUNTIME_SKILLS.requestProgress, 'scripts', 'request-groups.mjs'),
-    saveScript: join(skills, RUNTIME_SKILLS.ownerGoals, 'scripts', 'save_goals.py'),
+    requestProgressSkill: join(requestProgress, 'runtime-instructions.md'),
+    ownerGoalsSkill: join(ownerGoals, 'runtime-instructions.md'),
+    cli: join(requestProgress, 'scripts', 'request-groups.mjs'),
+    saveScript: join(ownerGoals, 'scripts', 'save_goals.py'),
   };
 }
 
