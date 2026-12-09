@@ -731,7 +731,9 @@ export class SessionSearch {
     const epoch = viewerEpoch ?? 'o.created_at_epoch';
     switch (orderBy) {
       case 'relevance':
-        return hasFTS ? `ORDER BY ${ftsTable}.rank ASC, ${epoch} DESC, o.id DESC` : `ORDER BY ${epoch} DESC, o.id DESC`;
+        return hasFTS
+          ? `ORDER BY ${ftsTable}.rank ASC${viewerEpoch ? ', o.id DESC' : ''}`
+          : `ORDER BY ${epoch} DESC, o.id DESC`;
       case 'date_desc':
         return `ORDER BY ${epoch} DESC, o.id DESC`;
       case 'date_asc':
@@ -940,7 +942,7 @@ export class SessionSearch {
         ? `ORDER BY ${epoch} ASC, s.id ASC`
         : orderBy === 'date_desc'
           ? `ORDER BY ${epoch} DESC, s.id DESC`
-          : `ORDER BY session_summaries_fts.rank ASC, ${epoch} DESC, s.id DESC`;
+          : `ORDER BY session_summaries_fts.rank ASC${viewerSearch ? ', s.id DESC' : ''}`;
 
       const sql = `
         SELECT s.*, s.discovery_tokens
