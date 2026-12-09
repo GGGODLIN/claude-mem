@@ -9,21 +9,16 @@ import {
 } from '../../src/services/telemetry/skill-id';
 
 const PROJECT_ROOT = join(import.meta.dir, '../..');
-const PLUGIN_SKILLS_DIR = join(PROJECT_ROOT, 'plugin/skills');
-
-function pluginSkillIdsOnDisk(): string[] {
-  return readdirSync(PLUGIN_SKILLS_DIR, { withFileTypes: true })
-    .filter((entry) => (
-      entry.isDirectory()
-      && existsSync(join(PLUGIN_SKILLS_DIR, entry.name, 'SKILL.md'))
-    ))
-    .map((entry) => entry.name)
-    .sort();
+function skillIdsOnDisk(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && existsSync(join(directory, entry.name, 'SKILL.md')))
+    .map(entry => entry.name);
 }
 
-describe('FIRST_PARTY_SKILL_IDS pinned to plugin/skills/', () => {
-  it('matches every plugin/skills/*/SKILL.md directory and no others', () => {
-    expect([...FIRST_PARTY_SKILL_IDS].sort()).toEqual(pluginSkillIdsOnDisk());
+describe('FIRST_PARTY_SKILL_IDS pinned to skill sources', () => {
+  it('matches the fork’s registered and unregistered skill sources', () => {
+    const ids = ['plugin/skills', 'skills-upstream'].flatMap(dir => skillIdsOnDisk(join(PROJECT_ROOT, dir)));
+    expect([...FIRST_PARTY_SKILL_IDS].sort()).toEqual(ids.sort());
   });
 
   it('collapses sibling mem-search copies to one first-party id', () => {

@@ -9,7 +9,7 @@ import { join } from 'path';
  */
 
 const PROJECT_ROOT = join(import.meta.dir, '../..');
-const VERSION_BUMP_SKILL = join(PROJECT_ROOT, 'plugin/skills/version-bump/SKILL.md');
+const VERSION_BUMP_SKILL = join(PROJECT_ROOT, 'skills-upstream/version-bump/SKILL.md');
 
 const SHIPPED_SKILL_ROOTS = [
   'plugin/skills',

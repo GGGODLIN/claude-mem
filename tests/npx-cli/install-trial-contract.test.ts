@@ -654,7 +654,7 @@ describe('installer trial-ready contract', () => {
       'docs/public/cursor/index.mdx',
       'docs/public/hooks-architecture.mdx',
       'src/services/worker/onboarding-explainer.md',
-      'plugin/skills/how-it-works/SKILL.md',
+      'skills-upstream/how-it-works/SKILL.md',
     ];
     for (const path of copies) {
       const text = readFileSync(join(repoRoot, path), 'utf-8');

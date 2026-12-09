@@ -196,17 +196,6 @@ const ENSURE_LAUNCHER_HOOK_TIMEOUT_SECONDS = 300;
 // only on `claude --init` / `--maintenance` (SPIKE item 8), never at runtime.
 const SHELL_FORM_HOOK_EVENTS = new Set(['Setup']);
 
-// Claude Code's PreToolUse Read timeout (seconds). The hook is synchronous so
-// the File Read Gate can deny a whole-file Read, which makes every Read wait on
-// it: bounded well under the old 60 s, and above the 3 s worker budget
-// (FILE_CONTEXT_WORKER_BUDGET_MS in src/cli/handlers/file-context.ts) plus hook
-// startup.
-const FILE_CONTEXT_HOOK_TIMEOUT_SECONDS = 15;
-
-// PreToolUse matcher (#4596, #4549): Read for the File Read Gate / file
-// timeline (read_file is Grok Build's read tool), plus the tools whose calls the memory-search handler inspects.
-const PRE_TOOL_USE_MATCHER = 'Read|^read_file$|^Bash$|^Grep$|^Glob$|^memory_search$|^memory$|^mcp__.+__memory_search$';
-
 export function shellTemplateManifest(buildShellCommand, buildCodexWindowsCommand, buildExecHook, buildEnsureLauncherExecHook) {
   const ccTrailing = (...tail) => [
     'node', '"$_P/scripts/bun-runner.js"', '"$_P/scripts/worker-service.cjs"', ...tail,
@@ -269,8 +258,6 @@ export function shellTemplateManifest(buildShellCommand, buildCodexWindowsComman
         // A tool call that fails (e.g. Bash exiting non-zero) is delivered here
         // instead of PostToolUse, so without it memory never sees a failed attempt.
         'PostToolUseFailure.0.0': claudeExecHook(['hook', 'claude-code', 'observation'], { timeout: 120, async: true }, '*'),
-        // Synchronous so the File Read Gate can deny a whole-file Read.
-        'PreToolUse.0.0': claudeExecHook(['hook', 'claude-code', 'file-context'], { timeout: FILE_CONTEXT_HOOK_TIMEOUT_SECONDS }, PRE_TOOL_USE_MATCHER),
         'Stop.0.0': claudeExecHook(['hook', 'claude-code', 'summarize'], { timeout: 120, async: true }),
         // Records that a subagent finished, so My Work stops showing it as working.
         'SubagentStop.0.0': claudeExecHook(['hook', 'claude-code', 'subagent-stop'], { timeout: 30, async: true }),
@@ -1326,11 +1313,8 @@ async function buildHooks() {
     ]);
     const requiredDistributionFiles = [
       'plugin/skills/mem-search/SKILL.md',
-      'plugin/skills/mode-creator/SKILL.md',
       'plugin/skills/mode-creator/scripts/install-mode.mjs',
       'plugin/skills/mode-creator/scripts/configure-telegram.mjs',
-      'plugin/skills/smart-explore/SKILL.md',
-      'plugin/skills/how-it-works/SKILL.md',
       'plugin/skills/how-it-works/onboarding-explainer.md',
       'plugin/hooks/hooks.json',
       HOOKS_MODULE.outfile,

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 // The childhood skill's default after-release watch is a full day. A shorter
 // default misses slow registry updates, late CI and overnight user reports.
-const text = readFileSync(join(import.meta.dir, '../../plugin/skills/childhood/SKILL.md'), 'utf8');
+const text = readFileSync(join(import.meta.dir, '../../skills-upstream/childhood/SKILL.md'), 'utf8');
 
 describe('childhood skill observation window', () => {
   it('defaults to 24 hours after the release is public or production is ready', () => {

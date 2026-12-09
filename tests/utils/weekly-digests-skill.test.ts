@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-const skill = readFileSync(join(import.meta.dir, '../../plugin/skills/weekly-digests/SKILL.md'), 'utf8');
+const skill = readFileSync(join(import.meta.dir, '../../skills-upstream/weekly-digests/SKILL.md'), 'utf8');
 const oldTimeline = 'Previously saved timeline\n';
 const newTimeline = '# Project timeline\n\n### Dec 2, 2026\n1 9:00am 💡 Recorded a decision\n';
 const unauthorized = JSON.stringify({ error: 'Unauthorized', message: 'Missing or invalid local API token' });

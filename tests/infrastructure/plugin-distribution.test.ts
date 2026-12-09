@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, chmodSync, realpathSync } from 'fs';
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, chmodSync, realpathSync, readdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import path from 'path';
@@ -9,7 +9,6 @@ import {
   buildShellCommand,
 } from '../../src/build/hook-shell-template.js';
 import { HOOK_TIMEOUTS } from '../../src/shared/hook-constants.js';
-import { FILE_CONTEXT_WORKER_BUDGET_MS } from '../../src/cli/handlers/file-context.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '../..');
@@ -82,7 +81,13 @@ function shellEval(command: string, env: Record<string, string>): { status: numb
 }
 
 describe('Plugin Distribution - Skills', () => {
-  const skillPath = path.join(projectRoot, 'plugin/skills/mem-search/SKILL.md');
+  const skillsRoot = path.join(projectRoot, 'plugin/skills');
+  const skillPath = path.join(skillsRoot, 'mem-search/SKILL.md');
+
+  it('exposes only mem-search in the fork marketplace', () => {
+    const names = readdirSync(skillsRoot).filter(name => existsSync(path.join(skillsRoot, name, 'SKILL.md')));
+    expect(names).toEqual(['mem-search']);
+  });
 
   it('should have valid YAML frontmatter with name and description', () => {
     const content = readFileSync(skillPath, 'utf-8');
@@ -538,22 +543,8 @@ describe('Plugin Distribution - Non-blocking bookkeeping hooks (#3206)', () => {
     expect(userPromptSubmit).not.toHaveProperty('async');
   });
 
-  it('keeps the PreToolUse Read file-context hook synchronous so the File Read Gate can deny', () => {
-    const hooksPath = path.join(projectRoot, 'plugin/hooks/hooks.json');
-    const parsed = JSON.parse(readFileSync(hooksPath, 'utf-8'));
-
-    const preToolUseGroup = parsed.hooks.PreToolUse[0];
-    const fileContext = preToolUseGroup.hooks[0];
-
-    const matcher = new RegExp(preToolUseGroup.matcher);
-    for (const tool of ['Read', 'Grep', 'Glob', 'memory_search', 'memory', 'mcp__native__memory_search']) {
-      expect(matcher.test(tool)).toBe(true);
-    }
-    expect(matcher.test('save_memory')).toBe(false);
-    expect(fileContext.args).toEqual(['hook', 'claude-code', 'file-context']);
-    // Claude Code ignores permissionDecision from an async hook, so an async
-    // file-context hook could never block a whole-file Read.
-    expect(fileContext).not.toHaveProperty('async');
+  it('does not register the fork’s synchronous Claude Code PreToolUse hook', () => {
+    expect(readJson('plugin/hooks/hooks.json').hooks).not.toHaveProperty('PreToolUse');
   });
 });
 
@@ -578,8 +569,6 @@ const codexHookPair = (tail: string[], entryOptions: Record<string, unknown> = {
 
 const SESSION_INIT_HOOK_TIMEOUT_SECONDS = 15;
 const SESSION_INIT_HOOK_PATH = 'UserPromptSubmit.0.0';
-const FILE_CONTEXT_HOOK_TIMEOUT_SECONDS = 15;
-const FILE_CONTEXT_HOOK_PATH = 'PreToolUse.0.0';
 
 type RuleAExpectation = string | { command: string; commandWindows?: string; timeout?: number };
 
@@ -640,15 +629,6 @@ describe('Spawn-Contract Templating - hook budgets and placeholders', () => {
     expect(hookEntryByPath(codex, SESSION_INIT_HOOK_PATH)?.timeout).toBeGreaterThan(
       (HOOK_TIMEOUTS.POST_SPAWN_WAIT + 2_000) / 1000,
     );
-  });
-
-  it('bounds the synchronous Claude Code PreToolUse Read hook below the legacy 60 second stall', () => {
-    const parsed = readJson('plugin/hooks/hooks.json');
-    const timeoutSeconds = hookEntryByPath(parsed, FILE_CONTEXT_HOOK_PATH)?.timeout;
-    expect(timeoutSeconds).toBe(FILE_CONTEXT_HOOK_TIMEOUT_SECONDS);
-    // The handler's worker budget must fit inside the host timeout with room
-    // for shell, node and bun startup.
-    expect(timeoutSeconds).toBeGreaterThan(FILE_CONTEXT_WORKER_BUDGET_MS / 1000 + 5);
   });
 
   it('never leaks a raw ${CLAUDE_PLUGIN_ROOT} into the resolved trailing command', () => {

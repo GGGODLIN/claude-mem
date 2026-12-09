@@ -204,7 +204,7 @@ describe('overall requests and progress reviews', () => {
   });
 
   it('every length the skill asks for is the target a refusal names', () => {
-  const skill = readFileSync(join(import.meta.dir, '../../plugin/skills/request-progress/SKILL.md'), 'utf8');
+  const skill = readFileSync(join(import.meta.dir, '../../skills-upstream/request-progress/SKILL.md'), 'utf8');
   // The story keeps its own target (STORY_NARRATIVE_TARGET), which its refusal names.
   const pairs = [...skill.matchAll(/about (\d+) chars and never over (\d+)/g)].map(([, about, cap]) => [Number(about), Number(cap)]).filter(([, cap]) => cap !== 12000);
   expect(pairs.length).toBeGreaterThan(10);
