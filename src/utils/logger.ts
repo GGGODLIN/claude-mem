@@ -21,6 +21,7 @@ export function parseLogLevel(value: unknown): LogLevel {
 }
 
 export type Component =
+  | 'OBS_GATE'
   | 'AGENTS_MD'
   | 'AUTO_UPDATE'
   | 'AWARENESS'

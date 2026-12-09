@@ -1,7 +1,7 @@
 
 import { logger } from '../../../utils/logger.js';
 import { hasStorableTitle } from '../../sqlite/observations/store.js';
-import { hasUnfinishedObservationBlock, parseAgentXml, type ParsedObservation, type ParsedSummary } from '../../../sdk/parser.js';
+import { hasUnfinishedObservationBlock, parseAgentXml, type ParsedObservation, type ParsedSummary, type ParseResult } from '../../../sdk/parser.js';
 import {
   classifyObserverOutput,
   isAnthropicVerificationHoldObserverOutput,
@@ -399,6 +399,7 @@ export interface ResponseContext {
    * labels resolve through this, never through mutable session state.
    */
   media?: ResponseMediaContext;
+  shouldDropObservationDraft?: (parsed: ParseResult) => Promise<boolean>;
 }
 
 export function snapshotResponseContext(session: ActiveSession, media?: ResponseMediaContext): ResponseContext {
@@ -793,6 +794,7 @@ export async function processAgentResponse(
   }
 
   const parsed = parseAgentXml(text, session.contentSessionId);
+  const dropObservationDraft = await context.shouldDropObservationDraft?.(parsed);
 
   // Provider enum for telemetry, derived once so the invalid-output and
   // success paths stamp the same value.
@@ -1075,6 +1077,17 @@ export async function processAgentResponse(
   // init reply, #4066).
   clearRejectedOutput(session);
   clearDebtForAnsweredWork(session);
+
+  if (dropObservationDraft) {
+    if (parsed.schemaDrift) {
+      session.observerSchemaReminder = true;
+    } else {
+      session.consecutiveSchemaDrifts = 0;
+    }
+    await confirmWithoutStorage(session, context, dbManager, sessionManager, worker);
+    releaseQuotaBreaker(session);
+    return null;
+  }
 
   if (!session.memorySessionId) {
     // A valid <skip_summary/> stores nothing, so it does not wait for the

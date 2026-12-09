@@ -232,6 +232,7 @@ export interface OpenAICompatConfig {
   reasoningMode?: 'off' | 'on';
   /** Resolved CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT override. */
   reasoningEffort?: OpenAICompatReasoningEffort;
+  magpieDispatch?: true;
   /**
    * Provider id whose CLAUDE_MEM_OPENAI_COMPAT_SESSION_ENDPOINTS entry chose
    * this config's endpoint. Present only when a session mapping applied; it
@@ -753,7 +754,14 @@ export function classifyOpenAICompatError(input: {
    * observer one.
    */
   summaryTurn?: true;
+  magpieDispatch?: true;
 }): ClassifiedProviderError {
+  // A relay can put an error inside HTTP 200 after inference. Only a real
+  // refusal can authorize a Magpie route change for this batch.
+  const refusal = input.magpieDispatch && input.status !== undefined
+    && [400, 401, 402, 403, 404, 410, 422, 429].includes(input.status)
+    ? { paidSendOutcome: 'rejected' as const }
+    : {};
   const body = input.bodyText ?? '';
   const lower = body.toLowerCase();
   const envelope = parseErrorEnvelope(body);
@@ -823,6 +831,7 @@ export function classifyOpenAICompatError(input: {
       kind: 'unrecoverable',
       code: OWN_MODEL_NOT_SERVED_CODE,
       cause: input.cause,
+      ...refusal,
       action: input.summaryTurn
         ? `The endpoint does not serve the summary model in this request. Set CLAUDE_MEM_TIER_SUMMARY_MODEL to an id this endpoint serves on ${serveRefusedModelAt(input.sessionEndpointProvider)}, or turn off CLAUDE_MEM_TIER_ROUTING_ENABLED. The API key was not changed.`
         : `The endpoint does not serve the model id in this request. Set CLAUDE_MEM_OPENAI_COMPAT_MODEL to an id this endpoint serves on ${serveRefusedModelAt(input.sessionEndpointProvider)}, or use CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL to replace or disable the preset default. The API key was not changed.`,
@@ -850,6 +859,7 @@ export function classifyOpenAICompatError(input: {
     return new ClassifiedProviderError(describe('auth error'), {
       kind: 'auth_invalid',
       cause: input.cause,
+      ...refusal,
       action: 'Check the API key for this endpoint (CLAUDE_MEM_OPENAI_COMPAT_API_KEY).',
     });
   }
@@ -894,6 +904,7 @@ export function classifyOpenAICompatError(input: {
     return new ClassifiedProviderError(describe('quota exhausted'), {
       kind: 'quota_exhausted',
       cause: input.cause,
+      ...refusal,
     });
   }
 
@@ -901,6 +912,7 @@ export function classifyOpenAICompatError(input: {
     return new ClassifiedProviderError(describe('rate limit'), {
       kind: 'rate_limit',
       cause: input.cause,
+      ...(input.magpieDispatch && input.status === 429 ? { paidSendOutcome: 'refused_before_work' as const } : {}),
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     });
   }
@@ -913,6 +925,7 @@ export function classifyOpenAICompatError(input: {
     return new ClassifiedProviderError(describe('not found'), {
       kind: 'unrecoverable',
       cause: input.cause,
+      ...refusal,
       action: 'Verify CLAUDE_MEM_OPENAI_COMPAT_BASE_URL and _MODEL — a 404 here usually means the base URL is wrong or the endpoint does not serve that model.',
     });
   }
@@ -921,6 +934,7 @@ export function classifyOpenAICompatError(input: {
     return new ClassifiedProviderError(describe('bad request'), {
       kind: 'unrecoverable',
       cause: input.cause,
+      ...refusal,
     });
   }
 
@@ -1381,6 +1395,7 @@ function noteFailoverTargetSwitch(primary: OpenAICompatConfig, selected: OpenAIC
 
 export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatConfig> {
   protected readonly providerName = 'OpenAI-compatible';
+  protected override readonly supportsMagpieDispatch = true;
   protected readonly syntheticIdPrefix = 'openai-compat';
   protected readonly observerUsageProvider = 'openai-compatible';
   // Match OpenRouter: forward the empty batch so the parser/recovery path sees
@@ -1390,6 +1405,15 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
 
   constructor(dbManager: DatabaseManager, sessionManager: SessionManager) {
     super(dbManager, sessionManager);
+  }
+
+  protected override configForMagpieModel(config: OpenAICompatConfig, model: string, effort?: string): OpenAICompatConfig {
+    return {
+      ...config,
+      model,
+      magpieDispatch: true,
+      reasoningEffort: resolveOpenAICompatReasoningEffort(effort) ?? config.reasoningEffort,
+    };
   }
 
   protected getConfig(): OpenAICompatConfig {
@@ -1685,6 +1709,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
         {
           kind: 'unrecoverable',
           cause: new Error('the endpoint refused this model id earlier'),
+          ...(config.magpieDispatch ? { paidSendOutcome: 'refused_before_work' as const } : {}),
           code: hostChosen ? HOST_MODEL_NOT_SERVED_CODE : OWN_MODEL_NOT_SERVED_CODE,
           action: hostChosen
             ? `The endpoint refused "${config.model}", ${HOST_MODEL_ORIGIN[hostChosen.setting]}. The observer does not send that id again; serve it on ${serveRefusedModelAt(config.sessionEndpointProvider)} and restart the worker, or turn off the host model opt-in.`
@@ -1746,7 +1771,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
           ),
       );
       const kind = label?.kind ?? 'observation';
-      if (candidate.model && (kind === 'init' || kind === 'observation')) {
+      if (!config.magpieDispatch && candidate.model && (kind === 'init' || kind === 'observation')) {
         rememberServedModel(candidate.apiUrl, candidate.model);
       }
       if (hopped && !result.servedModel) {
@@ -1850,7 +1875,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       liveness,
       label,
       onBilledFailure: (usage, model) => onUsage?.(chatObserverUsage(usage), model || config.model),
-      classify: (input) => classifyOpenAICompatError({ ...input, endpointLabel: label, requestUrl: config.apiUrl, hostChosenModel: hostChosenModelOfRequest(config), sessionEndpointProvider: config.sessionEndpointProvider, summaryTurn: config.summaryTurn }),
+      classify: (input) => classifyOpenAICompatError({ ...input, endpointLabel: label, requestUrl: config.apiUrl, hostChosenModel: hostChosenModelOfRequest(config), sessionEndpointProvider: config.sessionEndpointProvider, summaryTurn: config.summaryTurn, magpieDispatch: config.magpieDispatch }),
     });
     let omitReasoning = initialOmitReasoning;
     let omitTemperature = endpointRejectsTemperature(config.apiUrl, config.model);

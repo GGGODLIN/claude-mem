@@ -24,7 +24,9 @@ import type { SelectableProvider } from '../../ui/provider-options.js';
 import type { ObserverUsageBilling } from '../../shared/observer-usage-types.js';
 import { accumulateObserverUsage, normalizeObserverCallUsage, observerCallRecorder, observerUsageLogFields, type ObserverUsageSample } from './observer-usage.js';
 import { DEADLINE_EXCEEDED_CODE, DEFAULT_MODEL_DISABLED_CODE, HOST_MODEL_NOT_SERVED_CODE, OWN_MODEL_NOT_SERVED_CODE, PAID_SEND_BUDGET_EXHAUSTED_CODE, SESSION_ENDPOINT_REFUSED_CODE, isClassified, paidSendOutcomeOf, type ClassifiedProviderError } from './provider-errors.js';
-import { paidSendBudgetForClaimedBatch, type PaidSendBudget } from './paid-send-budget.js';
+import { paidSendBudgetForClaimedBatch, PaidSendBudget } from './paid-send-budget.js';
+import { BG_WRITER_MODELS, ECO_HYDROGEN_FALLBACK_MODEL, readBgWriterState, reserveEcoHydrogenTail, type BgWriterTask } from './magpie-dispatch.js';
+import { shouldDropMagpieDraft } from './magpie-observation-gate.js';
 import {
   shouldRecycleConversation,
   describeGenerationUsage,
@@ -55,6 +57,7 @@ import {
  */
 export interface ProviderQueryResult {
   content: string;
+  magpieRoute?: string;
   tokensUsed?: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -127,6 +130,12 @@ export interface OpenAIChatMessage {
 /** Sent when every turn is empty, so a request never carries `messages: []`. */
 const EMPTY_HISTORY_FALLBACK = '(context unavailable)';
 
+function canTryAnotherMagpieModel(error: unknown): boolean {
+  return isClassified(error) && !isAbortError(error) && error.kind !== 'context_overflow'
+    && error.code !== PAID_SEND_BUDGET_EXHAUSTED_CODE
+    && (error.paidSendOutcome === 'refused_before_work' || error.paidSendOutcome === 'rejected');
+}
+
 
 /**
  * Shared scaffolding for OpenAI-compatible, multi-turn HTTP providers
@@ -137,7 +146,7 @@ const EMPTY_HISTORY_FALLBACK = '(context unavailable)';
  * resolution, request shape, token estimation, usage/cost reporting) are
  * supplied by abstract members.
  */
-export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string; model: string; plainText?: boolean; summaryModel?: string }> {
+export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string; model: string; apiUrl?: string; plainText?: boolean; summaryModel?: string }> {
   protected dbManager: DatabaseManager;
   protected sessionManager: SessionManager;
 
@@ -153,6 +162,8 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
    * preserves that per-provider divergence.
    */
   protected abstract readonly forwardEmptyMessageResponse: boolean;
+  protected readonly supportsMagpieDispatch: boolean = false;
+  private readonly ecoHydrogenSendTimestamps: number[] = [];
 
   constructor(dbManager: DatabaseManager, sessionManager: SessionManager) {
     this.dbManager = dbManager;
@@ -260,6 +271,32 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     return null;
   }
 
+  private magpieDispatch(config: TConfig, task: BgWriterTask) {
+    return this.supportsMagpieDispatch && config.model === 'mem-observer' ? readBgWriterState(task) : undefined;
+  }
+
+  protected configForMagpieModel(config: TConfig, model: string, _effort?: string): TConfig {
+    return { ...config, model };
+  }
+
+  private async queryWithMagpieFallback(
+    selected: TConfig | undefined,
+    query: (config: TConfig) => Promise<ProviderQueryResult>,
+    fallback: () => Promise<ProviderQueryResult>,
+    signal?: AbortSignal,
+  ): Promise<ProviderQueryResult> {
+    if (!selected) return fallback();
+    signal?.throwIfAborted();
+    try {
+      const result = await query(selected);
+      return { ...result, servedModel: result.servedModel ?? selected.model };
+    } catch (error: unknown) {
+      if (!canTryAnotherMagpieModel(error)) throw error;
+      signal?.throwIfAborted();
+      return fallback();
+    }
+  }
+
   /**
    * One bounded, standalone call that condenses an oversized tool payload.
    *
@@ -282,14 +319,12 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // The field pass races `deadlineMs` (CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS).
     // Without it the request keeps the LLM per-attempt default, and a longer
     // field knob would never take effect on this path (#4134).
-    const result = await this.query(
-      [{ role: 'user', content: buildFieldCompressionPrompt(text, budgetChars) }],
-      config,
-      signal,
-      deadlineMs,
-      paidSendBudget,
-      label,
-    );
+    const recipe = this.magpieDispatch(config, 'claude-mem/field-compression')?.gptWriter;
+    const selected = recipe && this.configForMagpieModel(config, recipe.model, recipe.reasoningEffort);
+    const budget = paidSendBudget ?? (selected ? new PaidSendBudget(0, 1) : undefined);
+    const history: ConversationMessage[] = [{ role: 'user', content: buildFieldCompressionPrompt(text, budgetChars) }];
+    const send = (target: TConfig) => this.query(history, target, signal, deadlineMs, budget, label);
+    const result = await this.queryWithMagpieFallback(selected, send, () => send(config), signal);
     if (!result.content) return null;
     return { text: result.content, truncated: result.finishReason === 'length' || result.finishReason === 'MAX_TOKENS' };
   }
@@ -325,14 +360,13 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
     const model = this.resolveSummaryModel({ ...config, model: activeModelId ?? config.model }, settings);
     const summaryConfig = { ...config, model, plainText: true };
-    const result = await this.query(
-      [{ role: 'user', content: buildTelegramWrapupPrompt(input.summaryText) }],
-      summaryConfig,
-      undefined,
-      undefined,
-      undefined,
-      { kind: 'telegram_wrapup', sessionId: anonymousSessionId(input.contentSessionId) },
-    );
+    const recipe = this.magpieDispatch(config, 'claude-mem/wrapup')?.gptWriter;
+    const selected = recipe && this.configForMagpieModel(summaryConfig, recipe.model, recipe.reasoningEffort);
+    const budget = selected ? new PaidSendBudget(0, 1) : undefined;
+    const history: ConversationMessage[] = [{ role: 'user', content: buildTelegramWrapupPrompt(input.summaryText) }];
+    const label: ObserverRequestLabel = { kind: 'telegram_wrapup', sessionId: anonymousSessionId(input.contentSessionId) };
+    const send = (target: TConfig) => this.query(history, target, undefined, undefined, budget, label);
+    const result = await this.queryWithMagpieFallback(selected, send, () => send(summaryConfig));
     if (!result.content?.trim()) {
       const error = new Error(`${this.providerName} returned no text for the Telegram wrap-up`);
       logger.error('TELEGRAM', error.message, { sessionId: input.sessionDbId, model }, error);
@@ -756,14 +790,30 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // request preserves the provider's cached prefix. Retire the generation
     // through the existing budget/overflow paths rather than rewriting it.
 
+    const dispatch = this.magpieDispatch(config, 'claude-mem/observation');
+    const recipe = dispatch?.gptWriter;
+    const selected = recipe && this.configForMagpieModel(config, recipe.model, recipe.reasoningEffort);
+    const defaultWriter = dispatch ? this.configForMagpieModel(config, BG_WRITER_MODELS[dispatch.mode]) : config;
+    const budget = paidSendBudgetForClaimedBatch(session);
+    const turnImages = turnMedia?.images.length ? { images: turnMedia.images, maxBodyBytes: turnMedia.maxBodyBytes } : undefined;
+    const sessionSignal = session.abortController.signal;
+    const send = async (target: TConfig): Promise<ProviderQueryResult> => {
+      const result = await this.queryObserverTurn(session, target, budget, 'observation', turnImages, dispatch ? sessionSignal : undefined);
+      return dispatch ? { ...result, servedModel: result.servedModel ?? target.model, magpieRoute: target.model } : result;
+    };
     session.lastPromptSentAt = Date.now();
     session.lastGeneratorSource = 'ingest';
     let obsResponse: ProviderQueryResult;
     try {
-      obsResponse = await this.queryObserverTurn(
-        session, config, paidSendBudgetForClaimedBatch(session), 'observation',
-        turnMedia?.images.length ? { images: turnMedia.images, maxBodyBytes: turnMedia.maxBodyBytes } : undefined,
-      );
+      obsResponse = await this.queryWithMagpieFallback(selected, send, async () => {
+        try {
+          return await send(defaultWriter);
+        } catch (error: unknown) {
+          if (dispatch?.mode !== 'eco' || !canTryAnotherMagpieModel(error)) throw error;
+          if (!(await reserveEcoHydrogenTail(this.ecoHydrogenSendTimestamps, sessionSignal))) throw error;
+          return send(this.configForMagpieModel(config, ECO_HYDROGEN_FALLBACK_MODEL));
+        }
+      }, sessionSignal);
     } finally {
       // Clear the derivative bytes as soon as the request settles.
       if (turnMedia) turnMedia.images.forEach(image => { image.dataUrl = ''; });
@@ -790,6 +840,29 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // Appending it here too stored every reply twice (#3619), inflating the
     // window — and therefore every subsequent request — by ~50%.
     if (obsResponse.content || this.forwardEmptyMessageResponse) {
+      if (dispatch) {
+        const history = session.conversationHistory.slice();
+        responseContext = {
+          ...responseContext,
+          shouldDropObservationDraft: parsed => shouldDropMagpieDraft({
+            mode: dispatch.mode,
+            route: obsResponse.magpieRoute ?? defaultWriter.model,
+            writer: obsResponse.servedModel ?? defaultWriter.model,
+            sessionId: session.sessionDbId,
+            history,
+            apiUrl: config.apiUrl,
+            apiKey: config.apiKey,
+            userPrompt: session.userPrompt,
+            toolName: message.tool_name ?? '',
+            toolInput: optimized.toolInput,
+            toolOutput: optimized.toolOutput,
+            draft: obsResponse.content,
+            parsed,
+            fieldMaxChars,
+            signal: sessionSignal,
+          }),
+        };
+      }
       // Scoped to this reply: processAgentResponse consumes and clears it.
       session.lastFinishReason = obsResponse.finishReason ?? null;
       await processAgentResponse(
@@ -834,9 +907,12 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // switches to a smaller model can already hold a history that fit the old
     // window; the summary must not be paid for before the generation is
     // retired and its work returns through the normal live handoff.
+    const recipe = this.magpieDispatch(config, 'claude-mem/summary')?.gptWriter;
+    const selected = recipe && this.configForMagpieModel(summaryConfig, recipe.model, recipe.reasoningEffort);
     const summaryWindowTokens = await this.resolveContextWindow(summaryConfig);
+    const selectedWindowTokens = selected ? await this.resolveContextWindow(selected) : summaryWindowTokens;
     session.abortController.signal.throwIfAborted();
-    if (shouldRecycleConversation(session.conversationHistory, this.conversationMaxChars(session, summaryWindowTokens), session.lastContextTokens)) {
+    if (shouldRecycleConversation(session.conversationHistory, this.conversationMaxChars(session, Math.min(summaryWindowTokens, selectedWindowTokens)), session.lastContextTokens)) {
       await recycleObserverConversation(
         session,
         this.sessionManager,
@@ -863,7 +939,10 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
 
     session.lastPromptSentAt = Date.now();
     session.lastGeneratorSource = 'summarize';
-    const summaryResponse = await this.queryObserverTurn(session, summaryConfig, paidSendBudgetForClaimedBatch(session), 'summary');
+    const budget = paidSendBudgetForClaimedBatch(session);
+    const signal = session.abortController.signal;
+    const send = (target: TConfig) => this.queryObserverTurn(session, target, budget, 'summary', undefined, selected ? signal : undefined);
+    const summaryResponse = await this.queryWithMagpieFallback(selected, send, () => send(summaryConfig), signal);
 
     accumulateObserverUsage(session, summaryResponse);
     this.recordMeasuredContext(session, summaryResponse);
@@ -912,10 +991,11 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     paidSendBudget: PaidSendBudget | undefined,
     kind: ObserverRequestLabel['kind'],
     turnImages?: TurnImageRequest,
+    signal?: AbortSignal,
   ): Promise<ProviderQueryResult> {
     try {
       return await this.query(
-        session.conversationHistory, config, undefined, undefined, paidSendBudget, this.observerRequestLabel(session, kind, config), turnImages,
+        session.conversationHistory, config, signal, undefined, paidSendBudget, this.observerRequestLabel(session, kind, config), turnImages,
       );
     } catch (error: unknown) {
       if (!isClassified(error) || paidSendOutcomeOf(error) !== 'output_failure') throw error;
