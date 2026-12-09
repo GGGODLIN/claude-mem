@@ -50,6 +50,12 @@ stores only an at-most-once receipt before dispatch. That receipt is not an
 observation-completion checkpoint. Old observer entries in the disk spool are
 retired without inference. The non-inference metadata spool remains separate.
 
+The local fork also accepts current Claude Code observations and summaries from
+already-running v13 hooks that still write files. Only a local file notification
+or loopback nudge can hand them off, once, within the live handoff deadline and
+only if captured after the drainer started. v17 hooks still send directly. No
+startup, scheduled sweep, restart, or failed ingest can replay legacy inputs.
+
 An outage can leave a gap in generated memory. Preserve the original source
 transcript and saved observations. Do not hide that gap by quietly replaying
 fragments. A trusted cmem gateway HTTP 402 `allowance_exhausted` is a pre-inference

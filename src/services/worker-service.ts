@@ -17,7 +17,7 @@ import type { Database } from 'bun:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { buildWorkerUrl, getWorkerPort, getWorkerHost, fetchWithTimeout, isWorkerScriptOutsideRoot, workerHttpRequest, resolvePluginRoot, resolveWorkerScriptPath } from '../shared/worker-utils.js';
-import { InvalidWorkerUrlError, normalizeWorkerBaseUrl } from '../shared/worker-url.js';
+import { InvalidWorkerUrlError, isLoopbackHostname, normalizeWorkerBaseUrl } from '../shared/worker-url.js';
 import { InvalidWorkerPortError } from '../shared/install-port.js';
 import { getCurrentWorkerPid, verifyRestartedWorker } from './restart-verify.js';
 import { runShutdownSequence, WORKER_GRACEFUL_SHUTDOWN_DEADLINE_BASE_MS, type WorkerShutdownReason } from './worker-shutdown.js';
@@ -618,11 +618,9 @@ export class WorkerService implements WorkerRef {
   }
 
   /**
-   * Write hooks (observation, file edit, summarize, advisor calls, SessionEnd)
-   * spool one file per event and exit without waiting on the worker. Start
-   * draining as soon as SQLite is ready: migrate any leftover entries of the
-   * retired SessionEnd replay queue, then drain now and on every fs.watch
-   * event, hook nudge (POST /api/spool/nudge) and 30 s safety sweep.
+   * Drain durable hook metadata as soon as SQLite is ready. Old local hooks
+   * can still hand off fresh Claude events on a file notification or nudge;
+   * neither startup nor the safety sweep revives older inference inputs.
    */
   private startHookSpoolDrain(): void {
     try {
@@ -1000,8 +998,9 @@ export class WorkerService implements WorkerRef {
     // Hook spool nudge. Behind the init gate on purpose: before init it gets a
     // harmless 503 (the hook ignores the result) and the boot drain covers the
     // entry. Answers immediately; the drain is single-flight.
-    this.server.app.post('/api/spool/nudge', (_req, res) => {
-      void this.hookSpoolDrainer.requestDrain();
+    this.server.app.post('/api/spool/nudge', (req, res) => {
+      const peer = req.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
+      void this.hookSpoolDrainer.requestDrain(isLoopbackHostname(peer));
       res.status(202).json({ status: 'draining' });
     });
 

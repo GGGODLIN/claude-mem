@@ -206,6 +206,69 @@ describe('drainHookSpool', () => {
 });
 
 describe('HookSpoolDrainer', () => {
+  it('hands a new local Claude observation to ingest, not preboot or non-Claude fragments', async () => {
+    const spool = new HookSpool(join(spoolDir, 'spool'));
+    const drainer = new HookSpoolDrainer(spool);
+    const payload = { contentSessionId: 'legacy', platformSource: 'claude', toolName: 'Read', cwd: '/repo' };
+    const ingest = spyOn(ingestShared, 'ingestObservation');
+    spool.enqueue('observation', { ...payload, toolUseId: 'preboot' }, Date.now() - 1);
+    drainer.start();
+    try {
+      await drainer.requestDrain();
+      expect(ingest).not.toHaveBeenCalled();
+      spool.enqueue('observation', { ...payload, toolUseId: 'stale' }, Date.now() - 2_000);
+      spool.enqueue('observation', { ...payload, toolUseId: 'wrong-host', platformSource: 'codex' });
+      spool.enqueue('observation', { ...payload, toolUseId: 'fresh' });
+      await drainer.requestDrain(true);
+      expect(ingest.mock.calls.map(([event]) => event.toolUseId)).toEqual(['fresh']);
+      expect(ensureGeneratorRunning).toHaveBeenCalledTimes(1);
+      expect(spoolFiles(spool)).toEqual([]);
+    } finally {
+      drainer.stop();
+      ingest.mockRestore();
+    }
+  });
+
+  it('does not discard a fresh fragment when the nudge arrives during an existing drain', async () => {
+    const spool = new HookSpool(join(spoolDir, 'spool'));
+    let release!: () => void;
+    const firstPass = new Promise<void>(resolve => { release = resolve; });
+    let passes = 0;
+    const drainer = new HookSpoolDrainer(spool, async (current, isLive) => {
+      if (++passes === 1) await firstPass;
+      return drainHookSpool(current, isLive);
+    });
+    drainer.start();
+    try {
+      spool.enqueue('observation', { contentSessionId: 'racing', platformSource: 'claude', toolName: 'Read', cwd: '/repo' });
+      const nudged = drainer.requestDrain(true);
+      release();
+      await nudged;
+      expect(ensureGeneratorRunning).toHaveBeenCalledTimes(1);
+      expect(spoolFiles(spool)).toEqual([]);
+    } finally {
+      drainer.stop();
+    }
+  });
+
+  it('never retries a fresh legacy fragment when live ingest fails', async () => {
+    const spool = new HookSpool(join(spoolDir, 'spool'));
+    const drainer = new HookSpoolDrainer(spool);
+    const ingest = spyOn(ingestShared, 'ingestObservation').mockRejectedValue(new Error('ingest unavailable'));
+    drainer.start();
+    try {
+      await drainer.requestDrain();
+      spool.enqueue('observation', { contentSessionId: 'legacy', platformSource: 'claude', toolName: 'Read', cwd: '/repo' });
+      await drainer.requestDrain(true);
+      await drainer.requestDrain(true);
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expect(spoolFiles(spool)).toEqual([]);
+    } finally {
+      drainer.stop();
+      ingest.mockRestore();
+    }
+  });
+
   it('never runs two drains at once and coalesces requests made during a drain into one more pass', async () => {
     let active = 0;
     let maxActive = 0;

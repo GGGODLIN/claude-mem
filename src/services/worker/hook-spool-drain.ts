@@ -6,6 +6,7 @@ import { logger } from '../../utils/logger.js';
 import { ingestAdvisorCalls, ingestDeliverables, ingestObservation, ingestSessionEnd, ingestSubagentStop, ingestSummarize, requireIngestContext } from './http/shared.js';
 import { recordWorkStateInstruction, recordWorkStateMcp } from '../telemetry/work-state.js';
 import { isLiveObserverEvent, isExpiredObserverEvent } from '../../shared/observer-work-policy.js';
+import { LIVE_OBSERVER_HANDOFF_TIMEOUT_MS } from '../../shared/live-observer-handoff.js';
 
 const SAFETY_SWEEP_INTERVAL_MS = 30_000;
 
@@ -37,7 +38,7 @@ export async function ingestHookSpoolEntry(entry: HookSpoolEntry, markHandedOff:
       // the one current now (the drain may run prompts later).
       const result = await ingestObservation({ ...entry.payload, enqueuedAtEpochMs: entry.enqueuedAtEpochMs }, { markHandedOff });
       if (!result.ok) {
-        logger.warn('HOOK', 'Spooled observation was not ingested; keeping it for the next drain', {
+        logger.warn('HOOK', 'Spooled observation was not ingested', {
           kind: entry.kind,
           contentSessionId: entry.payload.contentSessionId,
           toolName: entry.payload.toolName,
@@ -102,14 +103,22 @@ export function hookSpoolConsumedMarkers(store: SessionStore): HookSpoolConsumed
   };
 }
 
-export async function drainHookSpool(spool: HookSpool = new HookSpool()): Promise<HookSpoolDrainResult> {
-  const result = await spool.drain((entry, markHandedOff) => {
-    // Compatibility cleanup only. Before this change hooks persisted these
-    // inputs; replaying them now would restart a paid observer backlog.
-    if (isLiveObserverEvent(entry.kind)) {
+type LegacyLiveCapture = (entry: HookSpoolEntry) => boolean;
+
+export async function drainHookSpool(
+  spool: HookSpool = new HookSpool(),
+  isLegacyLiveCapture?: LegacyLiveCapture,
+): Promise<HookSpoolDrainResult> {
+  const result = await spool.drain(async (entry, markHandedOff) => {
+    if (!isLiveObserverEvent(entry.kind)) return ingestHookSpoolEntry(entry, markHandedOff);
+    if (!isLegacyLiveCapture?.(entry)) {
       logger.debug('HOOK', 'Discarded legacy observer spool entry without inference', { kind: entry.kind });
       return true;
     }
+    // A v13 process can still send live events while pinned to its old bundle.
+    // Reserve before ingest so an unavailable worker or failed unlink can't retry them.
+    markHandedOff();
+    logger.debug('HOOK', 'Accepted live legacy Claude hook from local spool', { kind: entry.kind });
     return ingestHookSpoolEntry(entry, markHandedOff);
   }, hookSpoolConsumedMarkers(requireIngestContext().dbManager.getSessionStore()));
   if (result.drained > 0 || result.quarantined > 0 || result.expired > 0) {
@@ -129,14 +138,17 @@ export class HookSpoolDrainer {
   private drainPending = false;
   private watcher: ReturnType<typeof fsWatch> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private legacyLiveSince = Infinity;
+  private lastLocalHookAt = -Infinity;
 
   constructor(
     private readonly spool: HookSpool = new HookSpool(),
-    private readonly drain: (spool: HookSpool) => Promise<unknown> = drainHookSpool,
+    private readonly drain: (spool: HookSpool, isLegacyLiveCapture?: LegacyLiveCapture) => Promise<unknown> = drainHookSpool,
   ) {}
 
   /** Resolves when the drain that covers this request has finished. */
-  requestDrain(): Promise<void> {
+  requestDrain(fromLocalHook = false): Promise<void> {
+    if (fromLocalHook) this.lastLocalHookAt = Date.now();
     if (this.drainTask) {
       this.drainPending = true;
       return this.drainTask;
@@ -152,13 +164,15 @@ export class HookSpoolDrainer {
   }
 
   start(): void {
+    if (this.legacyLiveSince === Infinity) this.legacyLiveSince = Date.now();
     this.requestDrain();
 
     if (!this.watcher) {
       try {
         mkdirSync(this.spool.directory, { recursive: true });
-        this.watcher = fsWatch(this.spool.directory, { persistent: false }, () => {
-          this.requestDrain();
+        this.watcher = fsWatch(this.spool.directory, { persistent: false }, (_event, filename) => {
+          if (filename !== null && !filename.endsWith('.json')) return;
+          this.requestDrain(typeof filename === 'string' && /^(observation|summarize)-.*\.json$/.test(filename));
         });
         this.watcher.on('error', (error: Error) => {
           logger.warn('HOOK', 'Hook spool watch failed; relying on nudges and the safety sweep', {
@@ -182,6 +196,8 @@ export class HookSpoolDrainer {
   }
 
   stop(): void {
+    this.legacyLiveSince = Infinity;
+    this.lastLocalHookAt = -Infinity;
     this.watcher?.close();
     this.watcher = null;
     if (this.sweepTimer) {
@@ -194,7 +210,17 @@ export class HookSpoolDrainer {
     do {
       this.drainPending = false;
       try {
-        await this.drain(this.spool);
+        await this.drain(this.spool, entry => {
+          // A nudge can arrive while an existing pass is reading this file.
+          const now = Date.now();
+          return (entry.kind === 'observation' || entry.kind === 'summarize')
+            && entry.payload.platformSource === 'claude'
+            && this.lastLocalHookAt >= this.legacyLiveSince
+            && now - this.lastLocalHookAt < LIVE_OBSERVER_HANDOFF_TIMEOUT_MS
+            && entry.enqueuedAtEpochMs >= this.legacyLiveSince
+            // The v13 writer's monotonic counter can be a few ms ahead of wall time.
+            && Math.abs(now - entry.enqueuedAtEpochMs) < LIVE_OBSERVER_HANDOFF_TIMEOUT_MS;
+        });
       } catch (error: unknown) {
         logger.warn('HOOK', 'Hook spool drain pass failed; the next trigger retries', {
           directory: this.spool.directory,
