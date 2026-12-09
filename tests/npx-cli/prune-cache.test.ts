@@ -421,6 +421,28 @@ describe('pruneSupersededPluginCache', () => {
     expect(existsSync(join(root, '15.5.0', 'scripts', 'worker-service.cjs'))).toBe(true);
   });
 
+  it('keeps the local v13 hook alias even when Claude Code marks it orphaned', async () => {
+    scratch = mkdtempSync(join(tmpdir(), 'claude-mem-prune-fork-alias-'));
+    const root = join(scratch, 'cache');
+    const running = writeWorkerScript(root, '17.3.1');
+    const alias = join(root, '13.35.0');
+    mkdirSync(alias);
+    symlinkSync('../17.3.1/scripts', join(alias, 'scripts'));
+    writeFileSync(join(alias, '.orphaned_at'), 'marked by host');
+    writeWorkerScript(root, '13.34.0');
+    writeFileSync(join(root, '13.34.0', '.orphaned_at'), 'marked by host');
+
+    const result = await pruneSupersededPluginCache({
+      cacheRoot: root,
+      runningScriptPath: running,
+      registryPath: join(scratch, 'no-registry.json'),
+    });
+
+    expect(result.removed).toEqual(['13.34.0']);
+    expect(existsSync(join(alias, 'scripts', 'worker-service.cjs'))).toBe(true);
+    expect(existsSync(join(root, '17.3.1', '.orphaned_at'))).toBe(false);
+  });
+
   it('removes an old version when nothing is running from it', async () => {
     scratch = mkdtempSync(join(tmpdir(), 'claude-mem-prune-unprotected-'));
     const root = join(scratch, 'cache');

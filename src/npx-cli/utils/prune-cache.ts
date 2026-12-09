@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'fs';
 import { rm } from 'fs/promises';
 import path, { basename, isAbsolute, join, relative, resolve, sep } from 'path';
 import { installedPluginsPath, pluginCacheRootDirectory } from './paths.js';
@@ -513,6 +513,17 @@ export function planPluginCachePrune(
   const hostInUse = evaluateHostInUseRecords(root, names, probe);
   const keptByStartTime = hostInUse.inUseVersions.filter(version => !hostInUse.processNameOverrideOnlyVersions.includes(version));
   const protectedWithoutOverride = [...protectedVersions, ...workingVersions, ...keptByStartTime];
+  // The fork's v13 cache alias sends already-loaded hooks through v17's live
+  // handoff. The old host can mark the alias orphaned without marking v17.
+  if (names.includes('13.35.0') && names.includes('17.3.1') && protectedWithoutOverride.includes('17.3.1')) {
+    try {
+      if (readlinkSync(join(root, '13.35.0', 'scripts')) === '../17.3.1/scripts') {
+        protectedWithoutOverride.push('13.35.0');
+      }
+    } catch {
+      // A real v13 install (or one removed during the sweep) is not the alias.
+    }
+  }
   const plan = planCachePrune(names, keepCount, {
     protectedVersions: [...protectedWithoutOverride, ...hostInUse.processNameOverrideOnlyVersions],
     orphanedVersions,
