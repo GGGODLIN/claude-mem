@@ -334,6 +334,7 @@ export class SearchManager {
 
   private normalizeParams(args: any): any {
     const normalized: any = { ...args };
+    if (typeof normalized.query === 'string' && !normalized.query.trim()) delete normalized.query;
 
     if (normalized.filePath && !normalized.files) {
       // A single file path may itself contain commas.
@@ -581,7 +582,7 @@ export class SearchManager {
     const { category, effectiveObsType } = this.resolveTypeFilters(type, obs_type);
     assertSearchHasQueryOrFilter({
       query,
-      project: options.project ?? options.projects?.[0],
+      projects,
       platformSource: options.platformSource,
       dateRange: options.dateRange,
       obsType: effectiveObsType,

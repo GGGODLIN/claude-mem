@@ -1886,15 +1886,14 @@ export function matchScore(text: string, queryParts: string[]): number {
       score += 5;
     } else {
       let ti = 0;
-      let matched = 0;
+      let matchedLength = 0;
       for (const ch of part) {
         const idx = text.indexOf(ch, ti);
-        if (idx !== -1) {
-          matched++;
-          ti = idx + 1;
-        }
+        if (idx === -1) break;
+        matchedLength += ch.length;
+        ti = idx + ch.length;
       }
-      if (matched === part.length) {
+      if (matchedLength === part.length) {
         score += 1;
       }
     }

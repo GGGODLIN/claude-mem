@@ -107,7 +107,7 @@ const UNSEGMENTED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana
 export const MAX_MEMORY_SEARCH_TERMS = 64;
 
 function searchTokens(query: string): string[] {
-  return [...new Set(query.match(/[\p{L}\p{N}\p{S}_][\p{L}\p{N}\p{M}\p{S}_]*/gu) ?? [])];
+  return [...new Set(query.match(/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_]*|\p{S}/gu) ?? [])];
 }
 
 export function isMemorySearchQueryWithinLimit(query: string): boolean {

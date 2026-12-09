@@ -173,14 +173,16 @@ function flushScheduledPersist(): void {
   dirtyPath = null;
 }
 
+function isValidRowId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+}
+
 function normalizePendingIds(ids: unknown): number[] {
   if (!Array.isArray(ids)) {
     return [];
   }
 
-  return [...new Set(
-    ids.filter((id): id is number => Number.isInteger(id) && id > 0)
-  )].sort((a, b) => a - b);
+  return [...new Set(ids.filter(isValidRowId))].sort((a, b) => a - b);
 }
 
 /** Drop malformed and duplicate entries; keep the first occurrence's order. */
@@ -219,9 +221,9 @@ function normalizeProjectWatermarks(marks: Partial<ProjectWatermarks> | undefine
     : undefined;
 
   const normalized: ProjectWatermarks = {
-    observations: Number.isInteger(marks?.observations) ? marks?.observations as number : 0,
-    summaries: Number.isInteger(marks?.summaries) ? marks?.summaries as number : 0,
-    prompts: Number.isInteger(marks?.prompts) ? marks?.prompts as number : 0,
+    observations: isValidRowId(marks?.observations) ? marks.observations : 0,
+    summaries: isValidRowId(marks?.summaries) ? marks.summaries : 0,
+    prompts: isValidRowId(marks?.prompts) ? marks.prompts : 0,
   };
 
   if (pending && (pending.observations.length > 0 || pending.summaries.length > 0 || pending.prompts.length > 0)) {
@@ -549,7 +551,7 @@ export const ChromaSyncState = {
   },
 
   bump(project: string, kind: DocKind, id: number): void {
-    if (!Number.isInteger(id) || id <= 0) return;
+    if (!isValidRowId(id)) return;
     const all = load();
     const current = normalizeProjectWatermarks(all[project] ?? ZERO);
     let changed = false;
@@ -609,6 +611,7 @@ export const ChromaSyncState = {
    * mid-repair retries the row even below the watermark.
    */
   markFragmentReconciliation(project: string, kind: DocKind, id: number): void {
+    if (!isValidRowId(id)) return;
     const all = load();
     const current = normalizeProjectWatermarks(all[project] ?? ZERO);
     current.pending = current.pending ?? {};

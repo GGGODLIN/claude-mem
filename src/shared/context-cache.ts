@@ -219,31 +219,38 @@ export function removeContextCache(keys: ContextCacheKeys): void {
 export function readContextCache(keys: ContextCacheKeys, nowEpochMs: number): CachedContextFile | null {
   const filePath = contextCacheFilePath(keys);
   if (!existsSync(filePath)) return null;
-  let parsed: Partial<CachedContextFile>;
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as Partial<CachedContextFile>;
+    parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
   } catch (error) {
     logger.warn('HOOK', 'Context cache file unreadable; using the live path', { filePath },
       error instanceof Error ? error : new Error(String(error)));
     return null;
   }
-  if (typeof parsed.body !== 'string' || typeof parsed.renderedAtEpochMs !== 'number' || !parsed.keys
-    || typeof parsed.placeholderNonce !== 'string' || !PLACEHOLDER_NONCE_PATTERN.test(parsed.placeholderNonce)) {
+  const file = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Partial<CachedContextFile>
+    : null;
+  const cachedKeys = file?.keys;
+  if (typeof file?.body !== 'string' || typeof file.renderedAtEpochMs !== 'number'
+    || !Array.isArray(cachedKeys?.projects) || !cachedKeys.projects.every(project => typeof project === 'string')
+    || typeof cachedKeys.platformSource !== 'string' || typeof cachedKeys.colors !== 'boolean'
+    || (cachedKeys.cwd !== undefined && typeof cachedKeys.cwd !== 'string')
+    || typeof file.placeholderNonce !== 'string' || !PLACEHOLDER_NONCE_PATTERN.test(file.placeholderNonce)) {
     logger.warn('HOOK', 'Context cache file malformed; using the live path', { filePath });
     return null;
   }
-  if (nowEpochMs - parsed.renderedAtEpochMs > CONTEXT_CACHE_MAX_AGE_MS) {
+  if (nowEpochMs - file.renderedAtEpochMs > CONTEXT_CACHE_MAX_AGE_MS) {
     logger.debug('HOOK', 'Context cache older than the staleness limit; using the live path', {
       filePath,
-      renderedAtEpochMs: parsed.renderedAtEpochMs,
+      renderedAtEpochMs: file.renderedAtEpochMs,
     });
     return null;
   }
-  if (contextCacheVariantId(parsed.keys) !== contextCacheVariantId(keys)) {
+  if (contextCacheVariantId(cachedKeys) !== contextCacheVariantId(keys)) {
     logger.warn('HOOK', 'Context cache file written for other keys; using the live path', { filePath });
     return null;
   }
-  return parsed as CachedContextFile;
+  return file as CachedContextFile;
 }
 
 /** File names of every cached block in the cache dir (not the index, not temp files). */

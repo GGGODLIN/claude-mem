@@ -15,7 +15,7 @@ import type {
 } from './types.js';
 import { SEARCH_CATEGORIES, SEARCH_CONSTANTS, isCategoryRequested } from './types.js';
 import { ChromaUnavailableError } from './errors.js';
-import { projectReadKeysFor } from './project-where-filter.js';
+import { projectReadKeysFor, requestedSearchProjects } from './project-where-filter.js';
 import { AppError } from '../../server/ErrorHandler.js';
 import { logger } from '../../../utils/logger.js';
 import { normalizePlatformSource } from '../../../shared/platform-source.js';
@@ -39,6 +39,7 @@ function copyCategory<K extends SearchCategory>(
 interface SearchRequestInput {
   query?: unknown;
   project?: unknown;
+  projects?: unknown;
   platformSource?: unknown;
   dateRange?: { start?: unknown; end?: unknown } | null;
   obsType?: unknown;
@@ -64,7 +65,8 @@ export function assertSearchHasQueryOrFilter(input: SearchRequestInput): void {
   const hasDateRange = !!input.dateRange && (isPresent(input.dateRange.start) || isPresent(input.dateRange.end));
   const hasFilter = hasDateRange
     || input.hasToolError === true
-    || [input.project, input.platformSource, input.obsType, input.concepts, input.files].some(isPresent);
+    || requestedSearchProjects(input.project, input.projects).length > 0
+    || [input.platformSource, input.obsType, input.concepts, input.files].some(isPresent);
   if (!isPresent(input.query) && !hasFilter) {
     throw new AppError('Either query or filters required for search', 400, 'INVALID_SEARCH_REQUEST');
   }
@@ -326,6 +328,7 @@ export class SearchOrchestrator {
 
   private normalizeParams(args: any): NormalizedParams {
     const normalized: any = { ...args };
+    if (typeof normalized.query === 'string' && !normalized.query.trim()) delete normalized.query;
 
     if (normalized.concepts && typeof normalized.concepts === 'string') {
       normalized.concepts = normalized.concepts.split(',').map((s: string) => s.trim()).filter(Boolean);
