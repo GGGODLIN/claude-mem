@@ -6,18 +6,18 @@ import { SearchOrchestrator } from '../../../src/services/worker/search/SearchOr
 let store: SessionStore;
 afterEach(() => store?.close());
 
-function seed(epoch: number) {
-  const sid = `ordered-${epoch}`;
-  const id = store.createSDKSession(`content-${epoch}`, 'ordered-project', 'prompt');
+function seed(epoch: number, file = 'src/file.ts', sequence = epoch) {
+  const sid = `ordered-${sequence}`;
+  const id = store.createSDKSession(`content-${sequence}`, 'ordered-project', 'prompt');
   store.ensureMemorySessionIdRegistered(id, sid);
   const observation = store.storeObservation(sid, 'ordered-project', {
     type: 'discovery', title: sid, subtitle: null, narrative: sid,
-    facts: [], concepts: [], files_read: ['src/file.ts'], files_modified: [],
+    facts: [], concepts: [], files_read: [file], files_modified: [],
   }, 1, 0, epoch).id;
   const summary = store.importSessionSummary({
     memory_session_id: sid, project: 'ordered-project', request: sid,
     investigated: null, learned: null, completed: null, next_steps: null,
-    notes: null, files_read: JSON.stringify(['src/file.ts']), files_edited: null,
+    notes: null, files_read: JSON.stringify([file]), files_edited: null,
     prompt_number: 1, discovery_tokens: 0,
     created_at: new Date(epoch).toISOString(), created_at_epoch: epoch,
   }).id;
@@ -42,4 +42,19 @@ it.each([false, true])('paginates file observations and summaries in requested a
   const descending = await orchestrator.findByFile(path, { ...options, orderBy: 'date_desc' });
   expect(descending.observations.map(row => row.id)).toEqual([last.observation]);
   expect(descending.sessions.map(row => row.id)).toEqual([last.summary]);
+});
+
+it('paginates direct folder children across mixed separators and breaks timestamp ties by id', () => {
+  store = new SessionStore(':memory:');
+  const search = new SessionSearch(store.db);
+  const first = seed(1000, 'src\\area/folder\\first.ts', 1);
+  const second = seed(1000, 'src/area/folder/second.ts', 2);
+  seed(1000, 'src\\area/folder/deeper/nested.ts', 3);
+  const options = { project: 'ordered-project', isFolder: true, orderBy: 'date_desc' as const, limit: 1 };
+  const start = search.findByFile('src/area/folder', options);
+  const next = search.findByFile('src/area/folder', { ...options, offset: 1 });
+  expect(start.observations.map(row => row.id)).toEqual([second.observation]);
+  expect(start.sessions.map(row => row.id)).toEqual([second.summary]);
+  expect(next.observations.map(row => row.id)).toEqual([first.observation]);
+  expect(next.sessions.map(row => row.id)).toEqual([first.summary]);
 });

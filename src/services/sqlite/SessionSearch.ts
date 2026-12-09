@@ -729,16 +729,15 @@ export class SessionSearch {
     orderBy: SearchOptions['orderBy'] = 'relevance', hasFTS = true, ftsTable = 'observations_fts', viewerEpoch?: string,
   ): string {
     const epoch = viewerEpoch ?? 'o.created_at_epoch';
-    const tieBreaker = viewerEpoch ? ', o.id DESC' : '';
     switch (orderBy) {
       case 'relevance':
-        return hasFTS ? `ORDER BY ${ftsTable}.rank ASC${tieBreaker}` : `ORDER BY ${epoch} DESC${tieBreaker}`;
+        return hasFTS ? `ORDER BY ${ftsTable}.rank ASC, ${epoch} DESC, o.id DESC` : `ORDER BY ${epoch} DESC, o.id DESC`;
       case 'date_desc':
         return `ORDER BY ${epoch} DESC, o.id DESC`;
       case 'date_asc':
         return `ORDER BY ${epoch} ASC, o.id ASC`;
       default:
-        return `ORDER BY ${epoch} DESC${tieBreaker}`;
+        return `ORDER BY ${epoch} DESC, o.id DESC`;
     }
   }
 
@@ -941,7 +940,7 @@ export class SessionSearch {
         ? `ORDER BY ${epoch} ASC, s.id ASC`
         : orderBy === 'date_desc'
           ? `ORDER BY ${epoch} DESC, s.id DESC`
-          : `ORDER BY session_summaries_fts.rank ASC${viewerSearch ? ', s.id DESC' : ''}`;
+          : `ORDER BY session_summaries_fts.rank ASC, ${epoch} DESC, s.id DESC`;
 
       const sql = `
         SELECT s.*, s.discovery_tokens
@@ -1130,7 +1129,7 @@ export class SessionSearch {
     if (isFolder && normalizePath(filePath) === '.') return ['%'];
 
     const escape = (value: string) => value.replace(/[\\%_]/g, '\\$&');
-    const variants = [filePath, normalizePath(filePath), normalizePath(filePath).replaceAll('/', '\\')];
+    const variants = [filePath.replaceAll('\\', '/'), normalizePath(filePath)];
     const patterns = [...new Set(variants)].map(value => `%${escape(value)}%`);
     if (!isFolder || !/^([A-Za-z]:)?[\\/]/.test(filePath)) {
       return patterns;
@@ -1138,11 +1137,8 @@ export class SessionSearch {
     const segments = normalizePath(filePath).split('/').filter(segment => segment.length > 0);
     const firstRelativeSegment = /^[A-Za-z]:$/.test(segments[0] ?? '') ? 1 : 0;
     for (let start = firstRelativeSegment; start < segments.length; start += 1) {
-      const trailing = segments.slice(start);
-      for (const separator of ['/', '\\']) {
-        const prefix = trailing.join(separator) + separator;
-        patterns.push(`${escape(prefix)}%`, `${escape('.' + separator + prefix)}%`);
-      }
+      const prefix = segments.slice(start).join('/') + '/';
+      patterns.push(`${escape(prefix)}%`, `${escape('./' + prefix)}%`);
     }
     return patterns;
   }
@@ -1154,7 +1150,7 @@ export class SessionSearch {
 
   /** Any of `columns` (JSON arrays) holds a value matching any pattern; bind every pattern once per column. */
   private static jsonArrayLikeClause(columns: string[], patternCount: number): string {
-    const anyPattern = Array.from({ length: patternCount }, () => "type = 'text' AND value LIKE ? ESCAPE '\\'").join(' OR ');
+    const anyPattern = Array.from({ length: patternCount }, () => "type = 'text' AND replace(value, char(92), '/') LIKE ? ESCAPE '\\'").join(' OR ');
     return `(${columns.map(column => `EXISTS (SELECT 1 FROM json_each(${SessionSearch.fileArrayJson(column)}) WHERE ${anyPattern})`).join(' OR ')})`;
   }
 
@@ -1203,7 +1199,7 @@ export class SessionSearch {
       ...idClauses,
       SessionSearch.jsonArrayLikeClause(['o.files_read', 'o.files_modified'], pathPatterns.length),
     ].filter(Boolean).join(' AND ');
-    const orderClause = `${this.buildOrderClause(orderBy, false)}, o.id ${orderBy === 'date_asc' ? 'ASC' : 'DESC'}`;
+    const orderClause = this.buildOrderClause(orderBy, false);
 
     const observationsSql = `
       SELECT o.*, o.discovery_tokens
@@ -1273,11 +1269,12 @@ export class SessionSearch {
     baseConditions.push(SessionSearch.jsonArrayLikeClause(['s.files_read', 's.files_edited'], pathPatterns.length));
     sessionParams.push(...pathPatterns, ...pathPatterns);
 
+    const direction = orderBy === 'date_asc' ? 'ASC' : 'DESC';
     const sessionsSql = `
       SELECT s.*, s.discovery_tokens
       FROM session_summaries s
       WHERE ${baseConditions.join(' AND ')}
-      ORDER BY s.created_at_epoch ${orderBy === 'date_asc' ? 'ASC' : 'DESC'}
+      ORDER BY s.created_at_epoch ${direction}, s.id ${direction}
       ${paginationSql}
     `;
 

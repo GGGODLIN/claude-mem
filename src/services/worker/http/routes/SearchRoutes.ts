@@ -338,6 +338,9 @@ export class SearchRoutes extends BaseRouteHandler {
       : (query.filePath === undefined && typeof rawFilePath === 'string' && rawFilePath.includes(','))
         ? rawFilePath.split(',')[0].trim()
         : rawFilePath;
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      throw new AppError('filePath is required', 400, 'INVALID_SEARCH_REQUEST');
+    }
 
     const { observations, sessions } = await orchestrator.findByFile(filePath, query);
     const totalResults = observations.length + sessions.length;
@@ -373,7 +376,8 @@ export class SearchRoutes extends BaseRouteHandler {
     ];
 
     const order = query.orderBy === 'date_asc' ? 'asc' : 'desc';
-    combined.sort((a, b) => order === 'asc' ? a.epoch - b.epoch : b.epoch - a.epoch);
+    const direction = order === 'asc' ? 1 : -1;
+    combined.sort((a, b) => direction * (a.epoch - b.epoch || a.data.id - b.data.id));
     const resultsByDate = groupByDate(combined, item => item.created_at, { order });
 
     const lines: string[] = [];
