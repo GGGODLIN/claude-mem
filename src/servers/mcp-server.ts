@@ -584,7 +584,7 @@ async function workStateWriteGrouped(args: any): Promise<McpTextResult> {
 const WORK_STATE_WRITE_FORMS: Record<BatchEnabled, McpToolDefinition> = (() => {
   const base = {
     name: 'work_state_write',
-    description: 'Your canonical to-do list and working state for this project, kept across sessions: whatever is still open is shown at the start of every session. Each call appends one entry to a list. To-do item: fields {"task": "<name>", "status": "todo" | "doing" | "done" | "dropped", ...details}. State on the list itself: any other fields (the latest value of each key wins; null clears a key; "status": "done" closes the list). Returns what is still open in the list. Params: list (required), fields (required).',
+    description: 'Your canonical to-do list and working state for this project, kept across sessions: whatever is still open is shown at the start of every session. Each call appends one entry to a list. To-do item: fields {"task": "<name>", "status": "todo" | "doing" | "done" | "dropped", ...details}. Reuse the same task name to update an item. Mark a replaced item "dropped". State on the list itself: any other fields (the latest value of each key wins; null clears a key). Closing the list with "status": "done" hides list-level state. Open items remain visible until marked "done" or "dropped". Put running progress in a state key such as "progress". Returns what is still open in the list. Params: list (required), fields (required).',
     inputSchema: {
       type: 'object',
       properties: {
