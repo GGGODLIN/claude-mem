@@ -182,6 +182,13 @@ export const summarizeHandler: EventHandler = {
       return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
     }
 
+    // Unlike CLAUDE_MEM_DISABLE_SUMMARY, this per-install setting keeps the advisor
+    // and deliverables capture above: only the observer-model summary call is dropped.
+    if (loadFromFileOnce().CLAUDE_MEM_SUMMARY_ENABLED === 'false') {
+      logger.debug('HOOK', 'Skipping summary model call: CLAUDE_MEM_SUMMARY_ENABLED=false', { sessionId });
+      return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
+    }
+
     let lastAssistantMessage = '';
     // Observed-session model for telemetry (NOT the observer model): the model
     // the user's IDE session is running, read from its transcript.

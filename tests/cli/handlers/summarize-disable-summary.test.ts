@@ -21,6 +21,7 @@ const realDeliverablesCaptureSnapshot = { ...realDeliverablesCapture };
 const spooledEvents: string[] = [];
 const clearedSessions: string[] = [];
 let observerEnabled = 'true';
+let summaryEnabled = 'true';
 const capturedDeliverableSessions: string[] = [];
 
 mock.module('../../../src/cli/spool-hook-event.js', () => ({
@@ -43,6 +44,7 @@ mock.module('../../../src/shared/hook-settings.js', () => ({
     CLAUDE_MEM_EXCLUDED_PROJECTS: '',
     CLAUDE_MEM_CAPTURE_ADVISOR_CALLS: 'false',
     CLAUDE_MEM_OBSERVER_ENABLED: observerEnabled,
+    CLAUDE_MEM_SUMMARY_ENABLED: summaryEnabled,
   }),
 }));
 
@@ -75,6 +77,7 @@ describe('summarizeHandler with CLAUDE_MEM_DISABLE_SUMMARY (#4734)', () => {
     spooledEvents.length = 0;
     clearedSessions.length = 0;
     observerEnabled = 'true';
+    summaryEnabled = 'true';
     capturedDeliverableSessions.length = 0;
   });
 
@@ -128,6 +131,22 @@ describe('summarizeHandler with CLAUDE_MEM_DISABLE_SUMMARY (#4734)', () => {
     expect(result.exitCode).toBe(0);
     expect(spooledEvents).toEqual([]);
     expect(capturedDeliverableSessions).toEqual(['settings-disabled']);
+  });
+
+  it('skips only the summary when CLAUDE_MEM_SUMMARY_ENABLED is false in settings', async () => {
+    delete process.env.CLAUDE_MEM_DISABLE_SUMMARY;
+    summaryEnabled = 'false';
+
+    const result = await summarizeHandler.execute({
+      sessionId: 'summary-setting-off',
+      cwd: process.cwd(),
+      platform: 'claude-code',
+      lastAssistantMessage: 'Done with the review.',
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(spooledEvents).toEqual([]);
+    expect(capturedDeliverableSessions).toEqual(['summary-setting-off']);
   });
 
   it('spools the summary as before when the flag is unset', async () => {
