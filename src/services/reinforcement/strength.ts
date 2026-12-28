@@ -43,9 +43,12 @@ export function parseReinforcementDates(raw: string | null | undefined): string[
     // ageDays, whose NaN fallback scores it as reinforced today (age 1, the
     // maximum weight), so a corrupt or hand-edited value would outrank a
     // genuine old reinforcement. Malformed entries rank as no reinforcement.
-    return parsed.filter(
-      (d): d is string => typeof d === 'string' && d.length > 0 && !Number.isNaN(Date.parse(d)),
-    );
+    // Date.parse alone rolls 2026-02-30 over to March 2, so require a round trip.
+    return parsed.filter((d): d is string => {
+      if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+      const day = new Date(d);
+      return Number.isFinite(day.getTime()) && isoDay(day) === d;
+    });
   } catch {
     // [ANTI-PATTERN IGNORED]: a hand-edited or corrupt column must not break ranking; an unreadable history ranks as no reinforcement.
     return [];

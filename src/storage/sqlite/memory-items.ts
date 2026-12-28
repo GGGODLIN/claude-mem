@@ -104,8 +104,16 @@ function mapMemorySourceRow(row: MemorySourceRow): MemorySource {
 
 export const MAX_MEMORY_SEARCH_TERMS = 64;
 
+// A symbol next to a word is its own term: unicode61 drops it, so `aaa™` would
+// otherwise match every row that has only `aaa`.
+const WORD_OR_SYMBOL = /[\p{L}\p{N}_][\p{L}\p{N}\p{M}_]*|\p{S}/gu;
+
 function searchTokens(query: string) {
-  return serverSearchTokens(query, MAX_MEMORY_SEARCH_TERMS + 1);
+  const terms = new Map<string, boolean>();
+  for (const { literal, substring } of serverSearchTokens(query, MAX_MEMORY_SEARCH_TERMS + 1)) {
+    for (const term of substring ? [literal] : literal.match(WORD_OR_SYMBOL) ?? []) terms.set(term, substring);
+  }
+  return [...terms].map(([literal, substring]) => ({ literal, substring }));
 }
 
 export function isMemorySearchQueryWithinLimit(query: string): boolean {

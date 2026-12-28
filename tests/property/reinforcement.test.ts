@@ -39,6 +39,7 @@ test('reinforcement-valid-history: malformed dates do not boost an observation',
     fc.nat().map(number => `undated-${number}`),
     fc.integer({ min: 13, max: 99 }).map(month => `2026-${month}-01`),
     fc.integer({ min: 32, max: 99 }).map(day => `2026-06-${day}`),
+    fc.constantFrom('2026-02-30', '2026-06-31', '2026-6-1'),
   );
   fc.assert(fc.property(
     fc.array(age, { maxLength: 8 }), fc.array(malformed, { minLength: 1, maxLength: 5 }),

@@ -924,7 +924,8 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
             history,
             apiUrl: config.apiUrl,
             apiKey: config.apiKey,
-            userPrompt: session.userPrompt,
+            // A newer prompt can replace session.userPrompt while the writer is answering.
+            userPrompt: message.userRequest ?? session.userPrompt,
             toolName: message.tool_name ?? '',
             toolInput: optimized.toolInput,
             toolOutput: optimized.toolOutput,

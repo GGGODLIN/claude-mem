@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import fc from 'fast-check';
-import {
+import { TAG_NAMES,
   stripTags,
   stripMemoryTags,
   isInternalProtocolPayload,
@@ -20,14 +20,7 @@ import {
 } from '../../src/utils/context-injection.js';
 import { replaceTaggedContent } from '../../src/utils/claude-md-utils.js';
 
-const STRIPPED_TAGS = [
-  'private',
-  'claude-mem-context',
-  'system_instruction',
-  'system-instruction',
-  'persisted-output',
-  'system-reminder',
-] as const;
+const STRIPPED_TAGS = TAG_NAMES;
 
 // Prose free of angle brackets so it never accidentally forms tags
 const plainProseArb = fc
