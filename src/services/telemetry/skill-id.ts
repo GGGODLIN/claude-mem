@@ -10,6 +10,7 @@
  */
 
 export const FIRST_PARTY_SKILL_IDS = [
+  '2026',
   'agent-cost-report',
   'babysit',
   'backup-setup',
@@ -18,8 +19,10 @@ export const FIRST_PARTY_SKILL_IDS = [
   'ccs-align',
   'childhood',
   'cloud-sync',
+  'codex-setup',
   'design-is',
   'do',
+  'gbrain',
   'handoff',
   'how-it-works',
   'knowledge-agent',
@@ -31,11 +34,14 @@ export const FIRST_PARTY_SKILL_IDS = [
   'owner-goals',
   'pathfinder',
   'release',
+  'repo-index-trace',
   'request-progress',
   'screenpipe',
+  'set-mode',
   'smart-explore',
   'standup',
   'timeline-report',
+  'top-of-mind',
   'version-bump',
   'weekly-digests',
   'what-the',

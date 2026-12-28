@@ -12,6 +12,10 @@ import { viewerFr } from '../../src/ui/i18n/viewer-fr';
 import { settingsZh } from '../../src/ui/i18n/settings-zh';
 import { settingsKo } from '../../src/ui/i18n/settings-ko';
 import { settingsFr } from '../../src/ui/i18n/settings-fr';
+import { settingsPtBr } from '../../src/ui/i18n/settings-pt-BR';
+import { settingsRu } from '../../src/ui/i18n/settings-ru';
+import { MEANING_SEARCH_STATE_WORDS } from '../../src/ui/meaning-search-state';
+import { SECTION_SUBGROUPS } from '../../src/ui/viewer/components/ContextSettingsModal';
 import type { Settings } from '../../src/ui/viewer/types';
 import {
   SETTINGS_FOOTER_STATES, changedSettingKeys, numericSettingIssue, settingVisible, settingsFooterState,
@@ -36,6 +40,19 @@ describe('provider fields', () => {
     expect(settingVisible('CLAUDE_MEM_CLAUDE_AUTH_METHOD', settings)).toBe(true);
     expect(settingVisible('CLAUDE_MEM_QUOTA_FALLBACK_MODEL', settings)).toBe(false);
   });
+
+  it('shows the Claude observer effort only while some provider choice names Claude', () => {
+    const codexOnly = { CLAUDE_MEM_PROVIDER: 'codex', CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: 'off' };
+    expect(settingVisible('CLAUDE_MEM_OBSERVER_EFFORT', codexOnly)).toBe(false);
+    expect(settingVisible('CLAUDE_MEM_OBSERVER_EFFORT', { ...codexOnly, CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: 'claude' })).toBe(true);
+    expect(settingVisible('CLAUDE_MEM_OBSERVER_EFFORT', { ...codexOnly, CLAUDE_MEM_PROVIDER_BY_SOURCE: '{"claude":"claude"}' })).toBe(true);
+  });
+
+  it('lists each Claude effort setting beside the provider it belongs to', () => {
+    const keysOf = (title: string) => Object.values(SECTION_SUBGROUPS).flat().find(group => group?.title === title)?.keys;
+    expect(keysOf('Capture and AI provider')).toContain('CLAUDE_MEM_OBSERVER_EFFORT');
+    expect(keysOf('My Work AI models')).toContain('CLAUDE_MEM_WORK_VIEW_CLAUDE_EFFORT');
+  });
 });
 
 it('treats clearing a required number with no stored value as an edit', () => {
@@ -49,6 +66,32 @@ it('treats clearing a required number with no stored value as an edit', () => {
 const row = (id: number, title: string) => `  ${ESC}[2m#${id}${ESC}[0m  ${ESC}[2m5:21 PM${ESC}[0m  🔵  ${title} `;
 /** The note as the worker writes it (ContextBuilder.ts truncateTerminalPreview), from the one definition both share. */
 const NOTE = (shortening: PreviewShortening) => `${ESC}[0m\n\n${previewTruncationNote(shortening)}\n`;
+
+it('translates the search switch, its worker states and index progress in every settings catalog', () => {
+  const keys = [
+    'Search by meaning',
+    '{indexed} of {total} records indexed',
+    'Search status could not be loaded',
+    ...Object.values(MEANING_SEARCH_STATE_WORDS),
+  ];
+  for (const catalog of [settingsZh, settingsKo, settingsFr, settingsPtBr, settingsRu]) {
+    for (const key of keys) expect(catalog[key]).toBeTruthy();
+  }
+});
+
+it('renders meaning search status without nested conditional expressions', () => {
+  const file = 'src/ui/viewer/components/SettingsSearchStatus.tsx';
+  const source = ts.createSourceFile(file, readFileSync(join(REPO, file), 'utf8'), ts.ScriptTarget.Latest, true);
+  const statusLine = source.statements.find(node =>
+    ts.isFunctionDeclaration(node) && node.name?.text === 'SettingsSearchStatus');
+  expect(statusLine).toBeDefined();
+  function check(node: ts.Node, insideConditional = false): void {
+    const isConditional = ts.isConditionalExpression(node);
+    if (isConditional) expect(insideConditional).toBe(false);
+    ts.forEachChild(node, child => { check(child, insideConditional || isConditional); });
+  }
+  check(statusLine!);
+});
 
 describe('the context preview size line and shortened note', () => {
   it('counts what the preview returned exactly: characters without ANSI codes and observation rows', () => {

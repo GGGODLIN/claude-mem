@@ -75,6 +75,16 @@ describe('selected historical recovery', () => {
     expect(inventory.excludedCurrent.observation).toBe(2); expect(inventory.ledgerEntries.observation).toBe(3);
     expect(inventory.quarantine.pullOperations).toBe(2); expect(inventory.quarantine.pullDistinctEntities).toBe(1);
   });
+  it('selects and uploads a legacy row whose created_at_epoch is in seconds', async () => {
+    const legacy = historical(); const current = historical(); const outside = historical();
+    const setEpoch = (id: string, epoch: number) => db.prepare('UPDATE observations SET created_at_epoch = ? WHERE id = ?').run(epoch, id);
+    setEpoch(legacy, NOW / 1000);
+    setEpoch(outside, Date.parse('2025-07-01T00:00:00Z') / 1000);
+    expect(recovery.preview(SCOPE).items.map(item => item.originLocalId)).toEqual([legacy, current]);
+    const job = create(); resume(String(job.id)); await sync.flush();
+    expect(pages.flat().map((op: any) => JSON.parse(op.body).origin_local_id)).toEqual([legacy, current]);
+    expect(state(String(job.id)).status).toBe('complete');
+  });
   it('requires explicit bounded scope and an exact fresh preview before creating a paused idempotent job', () => {
     const id = historical(); historical();
     expect(() => recovery.preview({ ...SCOPE, maxItems: 1 })).toThrow('narrow');
@@ -120,7 +130,7 @@ describe('selected historical recovery', () => {
   });
   it('reports malformed selected content as a safe terminal failure without uploading it', async () => {
     const id = historical(); const job = create(); resume(job.id);
-    db.prepare("UPDATE observations SET facts = 'private malformed details' WHERE id = ?").run(id);
+    db.prepare("UPDATE observations SET files_read = 'private malformed details' WHERE id = ?").run(id);
     await sync.flush(); expect(pages.length).toBe(0);
     expect(state(job.id).status).toBe('complete'); expect(state(job.id).items[0].status).toBe('failed');
     expect(JSON.stringify(state(job.id))).not.toContain('private malformed');

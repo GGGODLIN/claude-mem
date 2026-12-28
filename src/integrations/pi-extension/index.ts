@@ -7,6 +7,7 @@
  * capture queue records its prompt before its tools and summary. Identity
  * comes from Pi's session manager: session_start carries a reason, not an ID.
  */
+import { nativeSearchDescription } from '../../shared/search-first.js';
 import { Type, type TSchema } from 'typebox';
 import { canonicalCaptureToolName } from '../../shared/capture-tool-names.js';
 import { createHarnessWorkerClient, readHarnessBooleanSetting } from '../harness-worker.js';
@@ -18,11 +19,14 @@ import {
 } from '../tool-call-issues.js';
 import { MAX_ENRICHMENT_CHARS } from '../opencode-plugin/tool-call-guidance.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
+import { MEMORY_SEARCH_CALLER_TIMEOUT_MS } from '../../ui/memory-search-contract.js';
+import { retainTextHeadTail } from '../../shared/text-truncation.js';
 
 interface PiMessage {
   role?: string;
   content?: unknown;
   timestamp?: number;
+  stopReason?: string;
   isError?: boolean;
   toolName?: string;
   toolCallId?: string;
@@ -81,6 +85,13 @@ interface Session {
   initialized: boolean;
   pendingToolHints: Map<string, ValidationIssue[]>;
   capturedToolResults: Set<string>;
+  rules?: RuleQuery;
+}
+
+interface RuleQuery {
+  q: string;
+  files?: string[];
+  result?: Promise<string>;
 }
 
 // The hint block shares OpenCode's same-turn guidance budget, so a system
@@ -163,8 +174,45 @@ function captureToolInput(toolName: string, input: unknown): unknown {
   return typeof fields.path === 'string' ? { ...fields, file_path: fields.path } : input;
 }
 
+// Only explicit file arguments belong in rule queries, never tool output or edit text.
+function ruleFiles(input: unknown): string[] {
+  const paths = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const path = value.trim();
+    if (path && !/^[a-z]+:\/\//i.test(path) && stripMemoryTags(path) === path) paths.add(path);
+  };
+  const addFile = (item: unknown) => {
+    if (!item || typeof item !== 'object') return;
+    const fields = item as Record<string, unknown>;
+    add(fields.file_path ?? fields.filePath ?? fields.path);
+  };
+  addFile(input);
+  const fields = input as { filePaths?: unknown; edits?: unknown } | undefined;
+  if (Array.isArray(fields?.filePaths)) fields.filePaths.forEach(add);
+  if (Array.isArray(fields?.edits)) fields.edits.forEach(addFile);
+  return [...paths];
+}
+
 export default function claudeMemPi(pi: PiExtensionAPI): void {
   const worker = createHarnessWorkerClient();
+  /**
+   * The worker's section of saved rules for this turn, or ''. It is used whole:
+   * a rule can span lines, and the last line counts the rules that did not fit.
+   * `transient`, because Pi builds the system message again for every model
+   * call: the worker must offer the same rules again for the next one.
+   */
+  async function matchRules(session: Session, { q, files }: RuleQuery): Promise<string> {
+    // One character is never a subject, so it matches no rule (RuleWordMatcher.ts).
+    if (q.length < 2 && !files?.length) return '';
+    try {
+      const response = await worker.post('/api/context/rules', { q, cwd: session.cwd, files, sessionId: session.id, transient: true });
+      const data = await response.json() as { context?: unknown } | null;
+      return typeof data?.context === 'string' ? data.context.trim() : '';
+    } catch {
+      return ''; // Optional recall must never disarm capture.
+    }
+  }
   let current: Session | undefined;
   let notificationShown = false;
   const ownsCapture = (session: Session, ctx: PiContext): boolean =>
@@ -195,7 +243,15 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
     worker.reset();
     try {
       await worker.ready();
-      const query = new URLSearchParams({ cwd: session.cwd, platform_source: 'pi' });
+      // Session-start context is source-scoped by default: the worker filters
+      // observations to the harness that recorded them. CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES
+      // opts out of that (#4251); the Claude Code hook path, the OpenCode plugin and
+      // the OMP hook honor it, so read it per request here too or a user who moves
+      // between harnesses sees their earlier memories disappear.
+      const query = new URLSearchParams({ cwd: session.cwd, sessionId: session.id });
+      if (!readHarnessBooleanSetting('CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES', false)) {
+        query.set('platform_source', 'pi');
+      }
       session.memory = (await worker.context(query)).trim();
     } catch (error) { warn(ctx, error); }
   };
@@ -208,6 +264,7 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
     const session = current;
     if (!session || !ownsCapture(session, ctx)) return;
     return enqueue(session, ctx, async () => {
+      session.rules = undefined;
       session.entryId = undefined;
       session.initialized = false;
       session.anchored = false;
@@ -254,6 +311,10 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
       const stamped = entry.message?.timestamp;
       if (typeof stamped !== 'number' || !Number.isFinite(stamped)) return;
       const prompt = extractTextContent(entry.message?.content);
+      // Compaction in the middle of a run can replace the prompt with a summary.
+      // The turn was matched when it was admitted, so its entry ID is enough then.
+      const compacted = branch.slice(branch.indexOf(entry) + 1).some(item => item.type === 'compaction');
+      if (compacted && session.initialized && session.entryId === entry.id) return { entry, prompt };
       const user = [...messages].reverse().find(message => message.role === 'user' && message.timestamp === stamped
         && extractTextContent(message.content).startsWith(prompt));
       if (!user) return;
@@ -266,10 +327,12 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
           session.anchored = false;
           session.excluded = true;
           session.initialized = false;
+          session.rules = undefined;
           return;
         }
         const { entry, prompt } = selected;
         if (session.entryId !== entry.id) {
+          session.rules = undefined;
           session.entryId = entry.id;
           session.initialized = false;
           session.anchored = false;
@@ -284,6 +347,7 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
         // a prompt/session so it cannot silently admit a text-based turn.
         const capability = await (await worker.request('/api/sessions/native-prompt-capability')).json() as {
           nativePromptId?: number;
+          dynamicRules?: number;
         };
         if (capability.nativePromptId !== 1) throw new Error('Upgrade the worker for native Pi prompt capture.');
         if (selectEntry()?.entry.id !== entry.id) return;
@@ -310,25 +374,45 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
         session.anchored = result.nativePromptCurrent === true;
         session.excluded = !session.anchored;
         session.needsSummary = session.anchored;
+        if (capability.dynamicRules === 1 && session.anchored) {
+          const q = stripMemoryTags(prompt);
+          if (q) session.rules = { q };
+        }
       } catch (error) {
         session.anchored = false;
         session.excluded = true;
         session.initialized = false;
+        session.rules = undefined;
         throw error;
       }
     });
     if (current !== session) return;
+    // Match outside the capture queue. A new turn or file replaces the entire
+    // query, so even a late response cannot populate its successor.
+    const rules = session.rules;
+    let rulesSection = '';
+    if (rules && session.anchored && !session.excluded) {
+      rulesSection = await (rules.result ??= matchRules(session, rules));
+      if (current !== session || session.rules !== rules) return;
+      try {
+        if (selectEntry()?.entry.id !== session.entryId) return;
+      } catch { return; }
+    }
     const hintEnabled = readHarnessBooleanSetting('CLAUDE_MEM_PI_TOOL_HINT_ENABLED', false);
     const hint = session.anchored && !session.excluded && hintEnabled
       ? renderToolHint(session.pendingToolHints)
       : undefined;
     session.pendingToolHints.clear();
     const wantsContext = session.anchored && !session.excluded && session.memory.length > 0;
-    if (!wantsContext && !hint) return;
+    const wantsRules = session.anchored && !session.excluded && rulesSection.length > 0;
+    if (!wantsContext && !wantsRules && !hint) return;
     const injected = [...messages];
     let content = base;
     if (wantsContext) {
       content += '\n\n<claude-mem-context>\n' + session.memory + '\n</claude-mem-context>';
+    }
+    if (wantsRules) {
+      content += '\n\n<claude-mem-rules>\n' + rulesSection + '\n</claude-mem-rules>';
     }
     if (hint) {
       content += '\n\n' + hint;
@@ -351,6 +435,10 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
     const qualified = event.isError === true ? buildQualifiedToolError(text) : undefined;
     return enqueue(session, ctx, async () => {
       if (!session.anchored || session.excluded) return;
+      if (session.rules && ['Read', 'Edit', 'Write'].includes(toolName)) {
+        const files = event.isError ? [] : ruleFiles(toolInput);
+        session.rules = { q: session.rules.q, files: files.length ? files : undefined };
+      }
       if (qualified?.validationIssues?.length && readHarnessBooleanSetting('CLAUDE_MEM_PI_TOOL_HINT_ENABLED', false)) {
         rememberToolHint(session, toolName, qualified.validationIssues);
       } else {
@@ -359,7 +447,8 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
       await worker.post('/api/sessions/observations', {
         contentSessionId: session.id, cwd: session.cwd, platformSource: 'pi',
         tool_name: toolName, tool_input: toolInput,
-        tool_response: qualified ?? text.slice(0, MAX_TOOL_ERROR_CHARS),
+        // Whole code points only: a lone surrogate has no UTF-8 form and lands as U+FFFD.
+        tool_response: qualified ?? retainTextHeadTail(text, MAX_TOOL_ERROR_CHARS, 0).head,
         tool_use_id: toolCallId,
         telemetryToolEpochMs,
       });
@@ -370,7 +459,8 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
     if (!session || !ownsCapture(session, ctx)) return;
     const message = event.message;
     if (message?.role === 'assistant') {
-      session.lastAssistant = extractTextContent(message.content);
+      // An interrupted reply has no text; keep the last text the turn produced.
+      session.lastAssistant = extractTextContent(message.content) || session.lastAssistant;
       return;
     }
     if (message?.role !== 'toolResult' || message.isError !== true) return;
@@ -385,6 +475,11 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
       : Date.now();
     return enqueue(session, ctx, async () => {
       if (!session.anchored || session.excluded) return;
+      // message_end may claim a rejected call before tool_result. Drop both
+      // the last filename and its cached match, preserving the turn prompt.
+      if (session.rules && ['Read', 'Edit', 'Write'].includes(toolName)) {
+        session.rules = { q: session.rules.q };
+      }
       if (qualified.validationIssues?.length && readHarnessBooleanSetting('CLAUDE_MEM_PI_TOOL_HINT_ENABLED', false)) {
         rememberToolHint(session, toolName, qualified.validationIssues);
       } else {
@@ -413,8 +508,13 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
       });
     });
   };
-  pi.on('agent_end', summarize);
-  pi.on('session_before_compact', summarize);
+  pi.on('agent_end', (event, ctx) => {
+    // Pi may retry a failed or cut-off reply after agent_end; agent_settled follows the last attempt.
+    const stopReason = event.messages?.at(-1)?.stopReason;
+    if (stopReason === 'error' || stopReason === 'length') return;
+    return summarize(event, ctx);
+  });
+  pi.on('agent_settled', summarize);
   pi.on('session_shutdown', (_event, ctx) => summarize(_event, ctx));
 
   const tool = (name: string, label: string, description: string, parameters: TSchema,
@@ -438,10 +538,10 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
     });
   };
   const limit = Type.Optional(Type.Integer({ minimum: 1, maximum: 50 }));
-  tool('mem_search', 'Smart search (default)', 'Step 1 of Smart search: search memory for an index of IDs; reason about mem_timeline context, then fetch only selected IDs with mem_get_observations.',
+  tool('mem_search', 'Smart search (default)', nativeSearchDescription('mem_'),
     Type.Object({ query: Type.String(), limit }), (params, signal) => {
       const query = new URLSearchParams({ query: String(params.query), limit: String(params.limit ?? 10) });
-      return worker.request('/api/search?' + query, { signal });
+      return worker.request('/api/search?' + query, { signal }, MEMORY_SEARCH_CALLER_TIMEOUT_MS);
     });
   tool('mem_timeline', 'Memory timeline', 'Inspect the neighborhood of an observation ID or search query. Supply anchor or query.',
     Type.Object({
@@ -451,12 +551,12 @@ export default function claudeMemPi(pi: PiExtensionAPI): void {
     }), (params, signal) => {
       if ((params.anchor === undefined) === (params.query === undefined)) throw new Error('Supply exactly one of anchor or query.');
       const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined).map(([key, value]): [string, string] => [key, String(value)]));
-      return worker.request('/api/timeline?' + query, { signal });
+      return worker.request('/api/timeline?' + query, { signal }, MEMORY_SEARCH_CALLER_TIMEOUT_MS);
     });
   tool('mem_get_observations', 'Memory observations', 'Fetch full records for IDs found by mem_search.',
     Type.Object({ ids: Type.Array(Type.Integer({ minimum: 1 }), { minItems: 1, maxItems: 100 }) }),
     (params, signal) => worker.request('/api/observations/batch', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params), signal,
-    }));
+    }, MEMORY_SEARCH_CALLER_TIMEOUT_MS));
 }
 

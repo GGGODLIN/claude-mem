@@ -90,6 +90,7 @@ The `<private>` tag filters content from automatic capture:
 - **Tool inputs** - Parameters passed to tools are filtered before observation creation
 - **Tool responses** - Output from tools is filtered before observation creation
 - **Search and Cloud Sync** - Private content from these capture paths does not reach the database, search indices or Cloud Sync
+- **Imported chats** - `claude-mem import chats` leaves out a Claude Code or Codex turn whose prompt is entirely private, replies included
 
 **Important**: Tags are stripped when automatic capture stores content, not from the live conversation. Claude sees the full content including `<private>` tags during the session; the tags and their content are absent only from the captured copy.
 
@@ -104,6 +105,8 @@ On the local worker (the default runtime), an explicit save stores the text you 
 - `work_state_write`
 
 A `<private>` block in an explicit save stays with the saved record. Saved observations can appear in search results, and saved records can be carried by existing Cloud Sync or export settings. If content must not be stored at all, do not send it in an explicit save; `<private>` tags do not remove it.
+
+The local SessionStart timeline and per-prompt semantic injection strip memory tags and their contents from manual note titles and text before displaying them. Both omit notes with no public text left in the body. This leaves the saved record unchanged.
 
 The server runtime (`CLAUDE_MEM_RUNTIME=server`) strips memory tags from explicitly saved memory items.
 

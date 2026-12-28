@@ -96,11 +96,12 @@ export function resolveSelectedApiProvider(settingsPath: string = paths.settings
 /**
  * The endpoint, key and model of the selected provider, or null with the reason
  * there is none. Read from the settings file the worker uses, so a key or model
- * changed there applies to the next step.
+ * changed there applies to the next step. `selectedProvider` replaces the
+ * settings' provider for a caller that dispatch already routed.
  */
-export function resolveApiTarget(settingsPath: string = paths.settings()): ApiTargetResolution {
+export function resolveApiTarget(settingsPath: string = paths.settings(), selectedProvider?: string): ApiTargetResolution {
   const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
-  const provider = String(settings.CLAUDE_MEM_PROVIDER ?? '').trim();
+  const provider = String(selectedProvider ?? settings.CLAUDE_MEM_PROVIDER ?? '').trim();
   const { extraBody, warning } = parseChatCompletionsExtraBody(settings.CLAUDE_MEM_API_AGENT_EXTRA_BODY, 'CLAUDE_MEM_API_AGENT_EXTRA_BODY');
   if (warning) logger.warn('WORKER', warning);
   const extra = extraBody ? { extraBody } : {};
@@ -171,7 +172,9 @@ export interface ApiAskOptions {
  * request would spend provider credit for nothing.
  */
 function isUnsupportedAnswerFormat(text: string): boolean {
-  return /response[_\s-]?format|json[_\s-]?schema|json[_\s-]?object|structured[_\s-]?output|guided[_\s-]?(json|decoding)/i.test(text);
+  // `response_schema` is what a Gemini-backed gateway calls the format it rejected, even though the
+  // request used OpenAI's `response_format`/`json_schema` names.
+  return /response[_\s-]?format|(?:json|response)[_\s-]?schema|json[_\s-]?object|structured[_\s-]?output|guided[_\s-]?(json|decoding)/i.test(text);
 }
 
 /** The answer formats to try, in order. The schema one is strictest. */

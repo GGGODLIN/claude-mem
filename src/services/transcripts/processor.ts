@@ -10,7 +10,7 @@ import { getValueByPath, resolveFieldSpec, resolveFields, matchesRule, recordTim
 import { expandHomePath, shouldSuppressNativeCodexAgentsContext } from './config.js';
 import type { TranscriptSchema, WatchTarget, SchemaEvent } from './types.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
-import { projectsQueryString } from '../../shared/project-list.js';
+import { projectsQueryString, projectsQueryValues } from '../../shared/project-list.js';
 import { spoolHookEvent } from '../../cli/spool-hook-event.js';
 import { ingestObservation, ingestSummarize } from '../worker/http/shared.js';
 import { canonicalCaptureToolName } from '../../shared/capture-tool-names.js';
@@ -68,8 +68,21 @@ export interface TranscriptFileContext {
   pendingTools?: Record<string, Record<string, { toolName: string; toolInput?: unknown }>>;
   /** Real host identity from the header, including non-UUID session IDs. */
   sessionId?: string;
+  codexForkStarted?: boolean;
   /** Every session this file's lines fed, content session id → platform source. */
   sessions?: Map<string, string>;
+}
+
+function codexForkChild(entry: unknown): string | undefined {
+  if (getValueByPath(entry, 'type') !== 'session_meta' || !getValueByPath(entry, 'payload.forked_from_id')) return;
+  const id = getValueByPath(entry, 'payload.id');
+  if (typeof id === 'string' && id) return id;
+}
+
+function startsCodexChild(entry: unknown, child: string): boolean {
+  return getValueByPath(entry, 'type') === 'event_msg'
+    && getValueByPath(entry, 'payload.type') === 'thread_settings_applied'
+    && getValueByPath(entry, 'payload.thread_id') === child;
 }
 
 /** How many subagent rollouts the processor remembers past their last turn. */
@@ -152,6 +165,7 @@ export class TranscriptEventProcessor {
     this.retireFileContext(file);
     file.cwd = undefined;
     file.sessionId = undefined;
+    file.codexForkStarted = undefined;
   }
 
   /** A transcript that is gone: its outstanding tool calls are dropped, and it lends none to other files. */
@@ -171,6 +185,41 @@ export class TranscriptEventProcessor {
     return new Set([...Object.keys(file.pendingTools ?? {}), ...(this.fileSessionKeys.get(file) ?? [])]);
   }
 
+  restoreCodexFork(
+    header: unknown,
+    file: TranscriptFileContext,
+    watch: WatchTarget,
+    schema: TranscriptSchema,
+    started?: boolean
+  ) {
+    if (schema.name !== 'codex') return;
+    const child = codexForkChild(header);
+    if (!child) return;
+    file.codexForkStarted = started ?? false;
+    if (started !== undefined) return;
+
+    const key = this.getSessionKey(watch, child);
+    const pending = file.pendingTools?.[key];
+    file.pendingTools = {};
+    file.cwd = undefined;
+    return async (line: string) => {
+      if (!file.codexForkStarted) {
+        if (line.includes('thread_settings_applied') && startsCodexChild(JSON.parse(line), child)) file.codexForkStarted = true;
+        return;
+      }
+      if (!line.includes('turn_context') && !(pending && line.includes('call_id'))) return;
+      const entry = JSON.parse(line);
+      if (entry?.type === 'turn_context' && typeof entry.payload?.cwd === 'string' && entry.payload.cwd.trim()) {
+        file.cwd = entry.payload.cwd;
+      }
+      const id = entry?.payload?.call_id;
+      if (pending && typeof id === 'string' && Object.hasOwn(pending, id)
+        && schema.events.some(event => event.action === 'tool_use' && matchesRule(entry, event.match, schema))) {
+        (file.pendingTools![key] ??= {})[id] = pending[id];
+      }
+    };
+  }
+
   async processEntry(
     entry: unknown,
     watch: WatchTarget,
@@ -179,6 +228,13 @@ export class TranscriptEventProcessor {
     file?: TranscriptFileContext
   ): Promise<void> {
     if (file) this.registerFileContext(file);
+    if (file && schema.name === 'codex') {
+      if (file.codexForkStarted === false) {
+        if (file.sessionId && startsCodexChild(entry, file.sessionId)) file.codexForkStarted = true;
+        return;
+      }
+      if (!file.sessionId && codexForkChild(entry)) file.codexForkStarted = false;
+    }
     for (const event of schema.events) {
       if (!matchesRule(entry, event.match, schema)) continue;
       await this.handleEvent(entry, watch, schema, event, sessionIdOverride ?? undefined, file);
@@ -246,7 +302,7 @@ export class TranscriptEventProcessor {
   ): Promise<void> {
     for (const event of schema.events) {
       if (event.action !== 'session_context' || !matchesRule(entry, event.match, schema)) continue;
-      await this.handleEvent(entry, watch, schema, event, sessionIdOverride ?? undefined, file);
+      await this.handleEvent(entry, watch, schema, event, sessionIdOverride ?? undefined, file, true);
     }
   }
 
@@ -303,12 +359,17 @@ export class TranscriptEventProcessor {
     schema: TranscriptSchema,
     event: SchemaEvent,
     sessionIdOverride?: string,
-    file?: TranscriptFileContext
+    file?: TranscriptFileContext,
+    priming = false
   ): Promise<void> {
-    const sessionId = this.resolveSessionId(entry, watch, schema, event, file?.sessionId ?? sessionIdOverride);
+    const fallbackId = file?.sessionId ?? sessionIdOverride;
+    const sessionId = this.resolveSessionId(entry, watch, schema, event, fallbackId);
     if (!sessionId) {
       logger.debug('TRANSCRIPT', 'Skipping event without sessionId', { event: event.name, watch: watch.name });
       return;
+    }
+    if (priming && file?.cwd && (!fallbackId || fallbackId === sessionId)) {
+      event = { ...event, fields: { ...event.fields, cwd: { value: file.cwd } } };
     }
     if (file) file.sessionId = sessionId;
 
@@ -750,7 +811,11 @@ export class TranscriptEventProcessor {
     const context = getProjectContext(cwd);
     const projectsQuery = projectsQueryString(context.allProjects);
 
-    const contextUrl = `/api/context/inject?${projectsQuery}&platformSource=${encodeURIComponent(session.platformSource)}`;
+    // Several keys could be a whole timeline, so say they are one checkout's: its saved project rules need that.
+    const checkoutParam = context.allProjects.length > 1
+      ? projectsQueryValues(context.allProjects).map(value => `&checkoutProject=${encodeURIComponent(value)}`).join('')
+      : '';
+    const contextUrl = `/api/context/inject?${projectsQuery}&platformSource=${encodeURIComponent(session.platformSource)}${checkoutParam}`;
     const agentsPath = expandHomePath(watch.context.path ?? `${cwd}/AGENTS.md`);
 
     const resolvedAgentsPath = path.resolve(agentsPath);

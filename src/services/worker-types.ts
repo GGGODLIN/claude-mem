@@ -16,6 +16,9 @@ export interface ConversationMessage {
   framing?: boolean;
 }
 
+/** Who picked a session's mode: the project's `.claude-mem.json`, or a GStack command. */
+export type SessionModeSource = 'project' | 'gstack';
+
 export interface ActiveSession {
   sessionDbId: number;
   contentSessionId: string;      
@@ -76,6 +79,8 @@ export interface ActiveSession {
   consecutiveInvalidOutputs: number;
   /** The claimed message ids `consecutiveInvalidOutputs` counts against. */
   invalidOutputBatchKey?: string | null;
+  /** Billed provider output failures in a row, across batches. A valid answer resets it (OutputRecovery). */
+  consecutiveProviderOutputFailures?: number;
   /**
    * Replies in a row that drifted off the observation schema and were salvaged
    * (#3461). Reaching ResponseProcessor's limit ends the generation so the next
@@ -206,6 +211,21 @@ export interface ActiveSession {
    * sends again, and a fresh one starts on the selected provider.
    */
   providerSwitchPending?: boolean;
+  /**
+   * Mode id this session's observer uses in place of the global
+   * CLAUDE_MEM_MODE: from the project's `.claude-mem.json`, or `code--gstack`
+   * once the session runs GStack. Live session state only, never persisted;
+   * the next session-init or GStack command sets it again.
+   */
+  modeOverride?: string;
+  /** Where `modeOverride` came from. The project file always wins. */
+  modeSource?: SessionModeSource;
+  /**
+   * Set when `modeOverride` changes while a generator runs. The generator
+   * ends at its next message boundary, like a provider switch, and the fresh
+   * one starts with the new mode's prompts. Nothing buffered is dropped.
+   */
+  modeSwitchPending?: boolean;
   respawnTimer?: ReturnType<typeof setTimeout>;
   /** When the latest compression prompt was dispatched to the model — telemetry compression_ms. */
   lastPromptSentAt?: number | null;
@@ -232,6 +252,13 @@ export interface ActiveSession {
   observerProvider?: string;
   /** Billing posture of the observed Claude Code session (closed enum, see observed-billing.ts) — telemetry observed_billing. */
   observedBilling?: string;
+  /**
+   * The CLAUDE_CONFIG_DIR this observed session exported, or null for Claude
+   * Code's default login. Live only: set from the hook when
+   * CLAUDE_MEM_OBSERVER_ACCOUNT=session; undefined means the opt-in is off (or
+   * an older hook sent no marker) and the worker-wide account applies.
+   */
+  observerClaudeConfigDir?: string | null;
   /** Whether the OpenRouter provider targets openrouter.ai or a custom OpenAI-compatible gateway — telemetry endpoint_class. */
   endpointClass?: 'openrouter' | 'custom';
   /**
@@ -255,6 +282,8 @@ export interface ActiveSession {
    * gets a new one. OpenRouter-family requests send it as `trace.trace_id`.
    */
   observerGenerationId?: string;
+  /** Prompt already carried by the observer, which can lag behind the host. */
+  observerPromptNumber?: number;
   /**
    * The finish reason an HTTP provider reported for the reply about to be
    * processed ('length' / 'MAX_TOKENS' = cut off at the output-token cap).
@@ -281,11 +310,20 @@ export interface ActiveSession {
   cumulativeCacheReadTokens?: number;
   /** SessionEnd requested one Telegram wrap-up after the latest summary lands. */
   telegramWrapupRequestedAt?: number | null;
+  /**
+   * The prompt number a SessionEnd arrived on while work was still pending, so
+   * completion waited for that work (#6892). A later prompt makes it stale.
+   */
+  sessionEndDeferredAtPromptNumber?: number | null;
   /** One-shot grace timer for a SessionEnd wrap-up request. */
   telegramWrapupTimer?: ReturnType<typeof setTimeout> | null;
 }
 
 export interface PendingMessage {
+  /** Captured project, frozen before a live session can change checkout. */
+  captureProject?: string;
+  /** Privacy-checked at ingest, before a newer prompt can replace session.userPrompt. */
+  userRequest?: string;
   mediaRefs?: MediaAttachmentRef[];
   mediaEventKey?: string;
   mediaFailures?: MediaFailureDescriptor[];
@@ -299,6 +337,10 @@ export interface PendingMessage {
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
+  /** Checkout branch at capture (null when detached); branch-scoped memory. */
+  branch?: string | null;
+  /** Checkout HEAD commit at capture; stamped on the stored rows. */
+  commitSha?: string;
 }
 
 export interface PendingMessageWithId extends PendingMessage {
@@ -307,6 +349,8 @@ export interface PendingMessageWithId extends PendingMessage {
 }
 
 export interface ObservationData {
+  captureProject?: string;
+  userRequest?: string;
   mediaRefs?: MediaAttachmentRef[];
   mediaEventKey?: string;
   mediaFailures?: MediaFailureDescriptor[];
@@ -318,6 +362,8 @@ export interface ObservationData {
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
+  branch?: string | null;
+  commitSha?: string;
 }
 
 export interface SSEEvent {
@@ -333,6 +379,8 @@ export interface PaginatedResult<T> {
   hasMore: boolean;
   offset: number;
   limit: number;
+  /** Keyset cursor for the next page (feeds only); null/absent when no older rows remain. */
+  nextCursor?: string | null;
 }
 
 export interface ViewerSettings {

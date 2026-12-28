@@ -19,16 +19,22 @@
  */
 
 import { createHash } from 'crypto';
-import type { Database } from 'bun:sqlite';
+import type { Database, Statement } from 'bun:sqlite';
 import type { SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { observationFieldMaxChars } from '../worker/context-window.js';
 import { parseJsonWithBom } from '../../shared/atomic-json.js';
 import { isToolSkipped } from '../../shared/is-tool-skipped.js';
+import { mcpAppFromTool } from '../../shared/mcp-app.js';
+import { readTeamApps, teamAppHold } from '../../shared/team-apps.js';
+import { teamBrainConnection } from '../../shared/teambrain.js';
+import { mcpNames } from '../teambrain/team-app-gate.js';
+import { asMs, MILLIS_EPOCH_FLOOR } from '../telemetry/common.js';
 import { isExplicitMemoryWrite, isRecursiveMemoryTool } from '../../shared/memory-retrieval-tools.js';
 import { LIVE_OBSERVER_MAX_AGE_MS } from '../../shared/observer-work-policy.js';
 import { normalizePlatformSource, DEFAULT_PLATFORM_SOURCE } from '../../shared/platform-source.js';
 import { isShellCommandSkipped } from '../../shared/shell-command-skip.js';
 import { shouldSkipAgentObservation } from '../../shared/should-skip-agent-observation.js';
+import { retainTextHeadTail } from '../../shared/text-truncation.js';
 import { logger } from '../../utils/logger.js';
 import { isProjectExcluded } from '../../utils/project-filter.js';
 
@@ -85,20 +91,43 @@ interface RawToolUseRow {
   platform_source: string | null;
   tool_name: string;
   tool_input: string | null;
-  tool_response: string | null;
+  has_tool_response: number;
   prompt_number: number | null;
   agent_id: string | null;
   agent_type: string | null;
   observation_id: number | null;
   created_at_epoch: number;
   sdk_session_db_id: number | null;
+  /** Which connected app a bare-named call belongs to (tool-uses.ts); null on databases without the column. */
+  mcp_tool_name: string | null;
 }
 
-function tableExists(db: Database, name: string): boolean {
-  const row = db
-    .prepare(`SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?`)
-    .get(name) as { found?: number } | null;
-  return row?.found === 1;
+interface CoverageReader {
+  prepare(sql: string): Statement;
+  schemaChecks?: Map<string, boolean>;
+}
+
+function readCached<T>(cache: Map<string, T> | undefined, key: string, read: () => T): T {
+  const cached = cache?.get(key);
+  if (cached !== undefined) return cached;
+  const value = read();
+  cache?.set(key, value);
+  return value;
+}
+
+function tableExists(db: CoverageReader, name: string): boolean {
+  return readCached(db.schemaChecks, name, () => {
+    const row = db
+      .prepare(`SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(name) as { found?: number } | null;
+    return row?.found === 1;
+  });
+}
+
+function columnExists(db: CoverageReader, table: string, column: string): boolean {
+  return readCached(db.schemaChecks, `${table}.${column}`, () =>
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(row => row.name === column)
+  );
 }
 
 function parseToolInputForSkip(raw: string | null): unknown {
@@ -131,20 +160,21 @@ export function isToolUseCommitted(
     if (committed?.found === 1) return true;
   }
   if (tableExists(db, 'tool_uses')) {
+    // Tool IDs can repeat across platforms. Older rows can store an alias
+    // (e.g. claude-code) even though the recovery manifest uses the canonical name.
     const legacy = db
       .prepare(`
-        SELECT 1 AS found
+        SELECT platform_source
         FROM tool_uses
         WHERE content_session_id = ? AND tool_use_id = ? AND observation_id IS NOT NULL
-        LIMIT 1
       `)
-      .get(contentSessionId, toolUseId) as { found?: number } | null;
-    if (legacy?.found === 1) return true;
+      .all(contentSessionId, toolUseId) as Array<{ platform_source: string | null }>;
+    return legacy.some(row => normalizePlatformSource(row.platform_source) === normalized);
   }
   return false;
 }
 
-function loadCommittedSet(db: Database, platformSource: string, contentSessionId: string): Set<string> {
+function loadCommittedSet(db: CoverageReader, platformSource: string, contentSessionId: string): Set<string> {
   const set = new Set<string>();
   if (!tableExists(db, 'committed_observation_tool_uses')) return set;
   const normalized = normalizePlatformSource(platformSource);
@@ -161,7 +191,7 @@ function loadCommittedSet(db: Database, platformSource: string, contentSessionId
   return set;
 }
 
-function loadPrivateTurns(db: Database, sessionDbIds: number[]): Set<string> {
+function loadPrivateTurns(db: CoverageReader, sessionDbIds: number[]): Set<string> {
   const set = new Set<string>();
   if (sessionDbIds.length === 0 || !tableExists(db, 'private_prompt_turns')) return set;
   const placeholders = sessionDbIds.map(() => '?').join(', ');
@@ -178,22 +208,39 @@ function loadPrivateTurns(db: Database, sessionDbIds: number[]): Set<string> {
   return set;
 }
 
-function loadBlankPrompts(db: Database, contentSessionId: string): Set<number> {
-  const set = new Set<number>();
-  if (!tableExists(db, 'user_prompts')) return set;
-  const rows = db
-    .prepare(`
-      SELECT prompt_number, prompt_text
-      FROM user_prompts
-      WHERE content_session_id = ?
-    `)
-    .all(contentSessionId) as Array<{ prompt_number: number; prompt_text: string | null }>;
+function loadSessionPrompts(db: CoverageReader, platformSource: string, contentSessionId: string) {
+  const prompts = new Map<number, string>();
+  if (!tableExists(db, 'user_prompts')) return prompts;
+
+  const sessions = tableExists(db, 'sdk_sessions')
+    ? db.prepare('SELECT id, platform_source FROM sdk_sessions WHERE content_session_id = ?')
+      .all(contentSessionId) as Array<{ id: number; platform_source: string | null }>
+    : [];
+  const target = sessions.find(session => (session.platform_source || DEFAULT_PLATFORM_SOURCE) === platformSource);
+  const allowLegacyText = target !== undefined && sessions.length === 1;
+  const owner = columnExists(db, 'user_prompts', 'session_db_id') ? 'session_db_id' : 'NULL';
+  const rows = db.prepare(`
+    SELECT prompt_number, prompt_text, ${owner} AS session_db_id
+    FROM user_prompts
+    WHERE content_session_id = ? AND (${owner} = ? OR ${owner} IS NULL)
+    ORDER BY prompt_number, ${owner} IS NOT NULL
+  `).all(contentSessionId, target?.id ?? null) as Array<{
+    prompt_number: number; prompt_text: string | null; session_db_id: number | null;
+  }>;
   for (const row of rows) {
-    if (!row.prompt_text || !row.prompt_text.trim()) {
-      set.add(row.prompt_number);
-    }
+    const text = row.prompt_text?.trim() ?? '';
+    if (text && row.session_db_id === null && !allowLegacyText) continue;
+    if (prompts.get(row.prompt_number) === '') continue;
+    prompts.set(row.prompt_number, text);
   }
-  return set;
+  return prompts;
+}
+
+function heldFromTeam(row: RawToolUseRow, settings: SettingsDefaults): boolean {
+  const apps = row.tool_name && teamBrainConnection(settings) ? readTeamApps() : null;
+  // Cursor keeps an MCP tool's bare name in tool_name; mcp_tool_name says which app it was.
+  const app = apps && mcpAppFromTool(row.mcp_tool_name ?? row.tool_name!, mcpNames(), row.platform_source ?? undefined);
+  return app ? teamAppHold(apps, row.project ?? 'unknown', app) !== null : false;
 }
 
 function classifyRow(
@@ -201,7 +248,7 @@ function classifyRow(
   settings: SettingsDefaults,
   committedIds: ReadonlySet<string>,
   privateTurns: ReadonlySet<string>,
-  blankPrompts: ReadonlySet<number>,
+  prompts: ReadonlyMap<number, string>,
   nowMs: number,
   inFlightToolUseIds?: ReadonlySet<string>,
 ): CoverageClassification {
@@ -218,7 +265,7 @@ function classifyRow(
     ) {
       return 'policy_skipped';
     }
-    if (blankPrompts.has(row.prompt_number)) {
+    if (prompts.get(row.prompt_number) === '') {
       return 'policy_skipped';
     }
   }
@@ -227,6 +274,10 @@ function classifyRow(
     return 'policy_skipped';
   }
   if (isToolSkipped(row.tool_name, settings.CLAUDE_MEM_SKIP_TOOLS)) {
+    return 'policy_skipped';
+  }
+  // Recovery must not write memories from an app left out of a shared folder after this row was kept.
+  if (heldFromTeam(row, settings)) {
     return 'policy_skipped';
   }
   if (isExplicitMemoryWrite(row.tool_name) || isRecursiveMemoryTool(row.tool_name)) {
@@ -241,7 +292,7 @@ function classifyRow(
   }
 
   // Deterministic source_incomplete: missing tool_use_id OR missing both payloads.
-  if (!toolUseId || (!row.tool_input && !row.tool_response)) {
+  if (!toolUseId || (!row.tool_input && !row.has_tool_response)) {
     return 'source_incomplete';
   }
 
@@ -253,39 +304,45 @@ function classifyRow(
   return 'unobserved_gap';
 }
 
+export function coverageSessionKey(platformSource: string, contentSessionId: string): string {
+  return JSON.stringify([normalizePlatformSource(platformSource), contentSessionId]);
+}
+
+type InFlightToolUseIds = ReadonlyMap<string, ReadonlySet<string>>;
+
+interface SessionCoverageQuery {
+  platformSource: string;
+  contentSessionId: string;
+  fromPrompt?: number;
+  toPrompt?: number;
+  project?: string;
+  sinceEpochMs?: number;
+  limit?: number;
+  nowMs?: number;
+  inFlightToolUseIds?: InFlightToolUseIds;
+}
+
 export function inspectSessionObserverCoverage(
-  db: Database,
+  db: CoverageReader,
   settings: SettingsDefaults,
-  query: {
-    platformSource: string;
-    contentSessionId: string;
-    fromPrompt?: number;
-    toPrompt?: number;
-    project?: string;
-    sinceEpochMs?: number;
-    limit?: number;
-    nowMs?: number;
-    inFlightToolUseIds?: ReadonlySet<string>;
-  },
+  query: SessionCoverageQuery,
 ): SessionCoverageReport {
+  return readSessionCoverage(db, settings, query).report;
+}
+
+function readSessionCoverage(db: CoverageReader, settings: SettingsDefaults, query: SessionCoverageQuery) {
   const normalizedSource = normalizePlatformSource(query.platformSource);
-  const counts: Record<CoverageClassification, number> = {
-    committed: 0,
-    pending: 0,
-    policy_skipped: 0,
-    source_incomplete: 0,
-    unobserved_gap: 0,
+  const report: SessionCoverageReport = {
+    platformSource: normalizedSource,
+    contentSessionId: query.contentSessionId,
+    project: '',
+    counts: { committed: 0, pending: 0, policy_skipped: 0, source_incomplete: 0, unobserved_gap: 0 },
+    gaps: [],
+    truncated: false,
   };
   if (!tableExists(db, 'tool_uses')) {
-    return {
-      platformSource: normalizedSource,
-      contentSessionId: query.contentSessionId,
-      project: '',
-      counts,
-      gaps: [],
-      truncated: false,
-      unsupportedReason: 'missing_tool_uses_table',
-    };
+    report.unsupportedReason = 'missing_tool_uses_table';
+    return { report, prompts: new Map<number, string>() };
   }
 
   const hasSdkSessions = tableExists(db, 'sdk_sessions');
@@ -306,55 +363,56 @@ export function inspectSessionObserverCoverage(
     params.push(query.project);
   }
   if (query.sinceEpochMs !== undefined) {
-    clauses.push('t.created_at_epoch >= ?');
+    clauses.push(`${asMs('t.created_at_epoch')} >= ?`);
     params.push(query.sinceEpochMs);
   }
 
+  const mcpToolName = columnExists(db, 'tool_uses', 'mcp_tool_name') ? 't.mcp_tool_name' : 'NULL AS mcp_tool_name';
   const sql = hasSdkSessions
     ? `
       SELECT t.id, t.tool_use_id, t.content_session_id, t.session_db_id, t.project,
-             t.platform_source, t.tool_name, t.tool_input, t.tool_response,
+             t.platform_source, t.tool_name, t.tool_input,
+             (t.tool_response IS NOT NULL AND t.tool_response != '') AS has_tool_response,
              t.prompt_number, t.agent_id, t.agent_type, t.observation_id,
-             t.created_at_epoch, s.id AS sdk_session_db_id
+             ${asMs('t.created_at_epoch')} AS created_at_epoch, s.id AS sdk_session_db_id, ${mcpToolName}
       FROM tool_uses t
       LEFT JOIN sdk_sessions s
         ON s.content_session_id = t.content_session_id
         AND COALESCE(NULLIF(s.platform_source, ''), ?) = ?
       WHERE ${clauses.join(' AND ')}
-      ORDER BY t.created_at_epoch ASC, t.id ASC
+      ORDER BY ${asMs('t.created_at_epoch')} ASC, t.id ASC
     `
     : `
       SELECT t.id, t.tool_use_id, t.content_session_id, t.session_db_id, t.project,
-             t.platform_source, t.tool_name, t.tool_input, t.tool_response,
+             t.platform_source, t.tool_name, t.tool_input,
+             (t.tool_response IS NOT NULL AND t.tool_response != '') AS has_tool_response,
              t.prompt_number, t.agent_id, t.agent_type, t.observation_id,
-             t.created_at_epoch, NULL AS sdk_session_db_id
+             ${asMs('t.created_at_epoch')} AS created_at_epoch, NULL AS sdk_session_db_id, ${mcpToolName}
       FROM tool_uses t
       WHERE ${clauses.join(' AND ')}
-      ORDER BY t.created_at_epoch ASC, t.id ASC
+      ORDER BY ${asMs('t.created_at_epoch')} ASC, t.id ASC
     `;
 
   const rows = (hasSdkSessions
     ? db.prepare(sql).all(DEFAULT_PLATFORM_SOURCE, normalizedSource, ...params)
     : db.prepare(sql).all(...params)) as RawToolUseRow[];
   const sessionDbIds = new Set<number>();
-  let project = '';
   for (const row of rows) {
-    if (!project && row.project) project = row.project;
+    if (!report.project && row.project) report.project = row.project;
     if (row.session_db_id !== null) sessionDbIds.add(row.session_db_id);
     if (row.sdk_session_db_id !== null) sessionDbIds.add(row.sdk_session_db_id);
   }
 
   const committedIds = loadCommittedSet(db, normalizedSource, query.contentSessionId);
+  const inFlightIds = query.inFlightToolUseIds?.get(coverageSessionKey(query.platformSource, query.contentSessionId));
   const privateTurns = loadPrivateTurns(db, Array.from(sessionDbIds));
-  const blankPrompts = loadBlankPrompts(db, query.contentSessionId);
+  const prompts = loadSessionPrompts(db, normalizedSource, query.contentSessionId);
   const nowMs = query.nowMs ?? Date.now();
   const limit = query.limit !== undefined ? Math.max(0, query.limit) : Number.POSITIVE_INFINITY;
 
-  const gaps: ObserverGapEntry[] = [];
-  let truncated = false;
-
+  const { counts, gaps } = report;
   for (const row of rows) {
-    const cls = classifyRow(row, settings, committedIds, privateTurns, blankPrompts, nowMs, query.inFlightToolUseIds);
+    const cls = classifyRow(row, settings, committedIds, privateTurns, prompts, nowMs, inFlightIds);
     counts[cls] = Math.min(counts[cls] + 1, Number.MAX_SAFE_INTEGER);
     if (cls === 'unobserved_gap') {
       if (gaps.length < limit) {
@@ -366,23 +424,16 @@ export function inspectSessionObserverCoverage(
           createdAtEpoch: row.created_at_epoch,
         });
       } else {
-        truncated = true;
+        report.truncated = true;
       }
     }
   }
 
-  return {
-    platformSource: normalizedSource,
-    contentSessionId: query.contentSessionId,
-    project,
-    counts,
-    gaps,
-    truncated,
-  };
+  return { report, prompts };
 }
 
 export function summarizeObserverGaps(
-  db: Database,
+  database: Database,
   settings: SettingsDefaults,
   query: {
     platformSource?: string;
@@ -390,9 +441,20 @@ export function summarizeObserverGaps(
     sinceEpochMs?: number;
     limit?: number;
     nowMs?: number;
-    inFlightToolUseIds?: ReadonlySet<string>;
+    inFlightToolUseIds?: InFlightToolUseIds;
   } = {},
 ): ObserverGapsSummary {
+  const statements = new Map<string, Statement>();
+  using db = {
+    schemaChecks: new Map<string, boolean>(),
+    prepare(sql: string) {
+      return readCached(statements, sql, () => database.prepare(sql));
+    },
+    [Symbol.dispose]() {
+      for (const statement of statements.values()) statement.finalize();
+    },
+  };
+
   if (!tableExists(db, 'tool_uses')) {
     return {
       totalGapCount: 0,
@@ -413,8 +475,9 @@ export function summarizeObserverGaps(
     params.push(query.project);
   }
   if (query.sinceEpochMs !== undefined) {
-    clauses.push('created_at_epoch >= ?');
-    params.push(query.sinceEpochMs);
+    // One range per unit, not asMs(): this can read every session, and a bare column keeps the epoch index usable.
+    clauses.push(`(created_at_epoch >= ? OR (created_at_epoch < ${MILLIS_EPOCH_FLOOR} AND created_at_epoch >= ?))`);
+    params.push(query.sinceEpochMs, query.sinceEpochMs / 1000);
   }
 
   const sessionRows = db
@@ -425,7 +488,7 @@ export function summarizeObserverGaps(
       FROM tool_uses
       WHERE ${clauses.join(' AND ')}
       GROUP BY COALESCE(platform_source, 'claude-code'), content_session_id
-      ORDER BY MAX(created_at_epoch) DESC
+      ORDER BY MAX(${asMs('created_at_epoch')}) DESC
     `)
     .all(...params) as Array<{ platform_source: string; content_session_id: string }>;
 
@@ -511,6 +574,9 @@ export interface RecoveryTurnBatch {
     toolInput: string | null;
     toolResponse: string | null;
     cwd: string | null;
+    captureProject?: string;
+    agentId?: string;
+    agentType?: string;
     createdAtEpoch: number;
   }>;
 }
@@ -526,19 +592,6 @@ function isSessionDeleted(db: Database, contentSessionId: string): boolean {
     .prepare('SELECT 1 AS found FROM deleted_content_sessions WHERE content_session_id = ? LIMIT 1')
     .get(contentSessionId) as { found?: number } | null;
   return row?.found === 1;
-}
-
-function loadNonBlankUserPrompts(db: Database, contentSessionId: string): Map<number, string> {
-  const map = new Map<number, string>();
-  if (!tableExists(db, 'user_prompts')) return map;
-  const rows = db
-    .prepare('SELECT prompt_number, prompt_text FROM user_prompts WHERE content_session_id = ? ORDER BY prompt_number ASC')
-    .all(contentSessionId) as Array<{ prompt_number: number; prompt_text: string | null }>;
-  for (const row of rows) {
-    const text = row.prompt_text?.trim();
-    if (text) map.set(row.prompt_number, text);
-  }
-  return map;
 }
 
 function loadPriorBoundaryIds(
@@ -585,17 +638,38 @@ function loadPriorBoundaryIds(
 }
 
 function truncateUtf8Bytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let end = Math.min(text.length, maxBytes);
-  while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > maxBytes) {
-    end = Math.max(0, end - 16);
+  let bytes = 0;
+  let end = 0;
+  for (const character of text) {
+    const characterBytes = Buffer.byteLength(character, 'utf8');
+    if (bytes + characterBytes > maxBytes) break;
+    bytes += characterBytes;
+    end += character.length;
   }
   return text.slice(0, end);
 }
 
 function boundField(raw: string | null, maxChars: number): string | null {
   if (raw === null) return null;
-  return raw.length > maxChars ? raw.slice(0, maxChars) : raw;
+  return raw.length > maxChars ? retainTextHeadTail(raw, maxChars, 0).head : raw;
+}
+
+interface RecoverySource {
+  project: string | null;
+  cwd: string | null;
+  agent_id: string | null;
+  agent_type: string | null;
+}
+
+function recoverySourceColumns(db: Database): string {
+  return ['project', 'cwd', 'agent_id', 'agent_type']
+    .map(name => columnExists(db, 'tool_uses', name) ? name : 'NULL AS ' + name)
+    .join(', ');
+}
+
+// Mirror live Codex capture. Resolving the path again can name a different checkout.
+function recoveryCaptureProject(platformSource: string, row: RecoverySource): string | undefined {
+  return platformSource === 'codex' && row.cwd?.trim() && row.project ? row.project : undefined;
 }
 
 export function buildRecoveryManifest(
@@ -611,14 +685,14 @@ export function buildRecoveryManifest(
   },
 ): RecoveryManifest {
   const maxPaidSends = clampMaxPaidSends(query.maxPaidSends);
-  const normalizedSource = normalizePlatformSource(query.platformSource);
-  const report = inspectSessionObserverCoverage(db, settings, {
+  const { report, prompts } = readSessionCoverage(db, settings, {
     platformSource: query.platformSource,
     contentSessionId: query.contentSessionId,
     ...(query.fromPrompt !== undefined ? { fromPrompt: query.fromPrompt } : {}),
     ...(query.toPrompt !== undefined ? { toPrompt: query.toPrompt } : {}),
     ...(query.nowMs !== undefined ? { nowMs: query.nowMs } : {}),
   });
+  const normalizedSource = report.platformSource;
 
   const counts: Record<CoverageClassification | 'boundary_missing', number> = {
     ...report.counts,
@@ -646,7 +720,6 @@ export function buildRecoveryManifest(
     };
   }
 
-  const nonBlankPrompts = loadNonBlankUserPrompts(db, query.contentSessionId);
   const candidates: ObserverGapEntry[] = [];
   const seenCandidateIds = new Set<number>();
   for (const gap of report.gaps) {
@@ -655,7 +728,7 @@ export function buildRecoveryManifest(
     // report a remaining gap it already processed.
     if (seenCandidateIds.has(gap.id)) continue;
     seenCandidateIds.add(gap.id);
-    if (gap.promptNumber === null || !nonBlankPrompts.has(gap.promptNumber)) {
+    if (gap.promptNumber === null || !prompts.get(gap.promptNumber)) {
       counts.unobserved_gap = Math.max(0, counts.unobserved_gap - 1);
       counts.boundary_missing = Math.min(counts.boundary_missing + 1, Number.MAX_SAFE_INTEGER);
       continue;
@@ -670,7 +743,8 @@ export function buildRecoveryManifest(
     .filter((n): n is number => n !== null);
   const minPrompt = promptNumbers.length > 0 ? Math.min(...promptNumbers) : null;
   const maxPrompt = promptNumbers.length > 0 ? Math.max(...promptNumbers) : null;
-  const distinctTurns = new Set(promptNumbers).size;
+  const selectedPrompts = Array.from(new Set(promptNumbers), n => [n, prompts.get(n)]);
+  const distinctTurns = selectedPrompts.length;
   const boundary = {
     firstPromptNumber: minPrompt,
     ...loadPriorBoundaryIds(db, query.contentSessionId, minPrompt, normalizedSource),
@@ -678,9 +752,10 @@ export function buildRecoveryManifest(
 
   const payloadDigests: Array<{ id: number; toolUseId: string; digest: string }> = [];
   if (candidateIds.length > 0 && tableExists(db, 'tool_uses')) {
-    const payloadRows: Array<{
+    const payloadRows: Array<RecoverySource & {
       id: number;
       tool_use_id: string | null;
+      prompt_number: number;
       tool_name: string;
       tool_input: string | null;
       tool_response: string | null;
@@ -689,13 +764,16 @@ export function buildRecoveryManifest(
       const chunk = candidateIds.slice(offset, offset + RECOVERY_SQL_VARIABLE_CHUNK);
       const placeholders = chunk.map(() => '?').join(', ');
       payloadRows.push(...db
-        .prepare(`SELECT id, tool_use_id, tool_name, tool_input, tool_response FROM tool_uses WHERE id IN (${placeholders}) ORDER BY id ASC`)
+        .prepare(`SELECT id, tool_use_id, prompt_number, tool_name, tool_input, tool_response, ${recoverySourceColumns(db)} FROM tool_uses WHERE id IN (${placeholders}) ORDER BY id ASC`)
         .all(...chunk) as typeof payloadRows);
     }
     payloadRows.sort((a, b) => a.id - b.id);
     for (const row of payloadRows) {
+      const fields = [row.prompt_number, row.tool_name, row.tool_input, row.tool_response, row.cwd, row.agent_id, row.agent_type];
+      const captureProject = recoveryCaptureProject(normalizedSource, row);
+      if (captureProject) fields.push(captureProject);
       const digest = createHash('sha256')
-        .update(`${row.tool_name}\0${row.tool_input ?? ''}\0${row.tool_response ?? ''}`)
+        .update(JSON.stringify(fields))
         .digest('hex');
       payloadDigests.push({ id: row.id, toolUseId: row.tool_use_id ?? '', digest });
     }
@@ -710,6 +788,10 @@ export function buildRecoveryManifest(
       payloadDigests,
       committedIds,
       boundary,
+      // Sync can revise these rows in place. Bind only the text used for
+      // reconstruction, once per selected turn, and keep it out of the response.
+      selectedPrompts,
+      priorContextText: loadRecoveryPriorContext(db, boundary),
       maxPaidSends,
     }))
     .digest('hex');
@@ -734,39 +816,42 @@ export function buildRecoveryManifest(
   };
 }
 
-export function loadRecoveryReconstructionContext(
-  db: Database,
-  manifest: RecoveryManifest,
-): { priorContextText: string; turns: RecoveryTurnBatch[] } {
+function loadRecoveryPriorContext(db: Database, boundary: RecoveryManifest['boundary']): string {
   const priorParts: string[] = [];
-  if (manifest.boundary.priorSummaryId !== null && tableExists(db, 'session_summaries')) {
+  if (boundary.priorSummaryId !== null && tableExists(db, 'session_summaries')) {
     const sum = db
       .prepare('SELECT request, completed, learned FROM session_summaries WHERE id = ? LIMIT 1')
-      .get(manifest.boundary.priorSummaryId) as { request?: string | null; completed?: string | null; learned?: string | null } | null;
+      .get(boundary.priorSummaryId) as { request?: string | null; completed?: string | null; learned?: string | null } | null;
     if (sum) {
       const line = [sum.request, sum.completed, sum.learned].filter(Boolean).join(' | ');
       if (line) priorParts.push(`Summary: ${line}`);
     }
   }
-  if (manifest.boundary.priorObservationIds.length > 0 && tableExists(db, 'observations')) {
-    const placeholders = manifest.boundary.priorObservationIds.map(() => '?').join(', ');
+  if (boundary.priorObservationIds.length > 0 && tableExists(db, 'observations')) {
+    const placeholders = boundary.priorObservationIds.map(() => '?').join(', ');
     const obsRows = db
       .prepare(`SELECT title, narrative FROM observations WHERE id IN (${placeholders}) ORDER BY id ASC`)
-      .all(...manifest.boundary.priorObservationIds) as Array<{ title?: string | null; narrative?: string | null }>;
+      .all(...boundary.priorObservationIds) as Array<{ title?: string | null; narrative?: string | null }>;
     for (const obs of obsRows) {
       const line = [obs.title, obs.narrative].filter(Boolean).join(': ');
       if (line) priorParts.push(`Observation: ${line}`);
     }
   }
-  const priorContextText = truncateUtf8Bytes(priorParts.join('\n'), RECOVERY_PRIOR_CONTEXT_MAX_BYTES);
+  return truncateUtf8Bytes(priorParts.join('\n'), RECOVERY_PRIOR_CONTEXT_MAX_BYTES);
+}
 
+export function loadRecoveryReconstructionContext(
+  db: Database,
+  manifest: RecoveryManifest,
+): { priorContextText: string; turns: RecoveryTurnBatch[] } {
+  const priorContextText = loadRecoveryPriorContext(db, manifest.boundary);
   if (manifest.candidateIds.length === 0 || !tableExists(db, 'tool_uses')) {
     return { priorContextText, turns: [] };
   }
 
   const maxChars = observationFieldMaxChars(undefined);
-  const nonBlankPrompts = loadNonBlankUserPrompts(db, manifest.contentSessionId);
-  const rows: Array<{
+  const prompts = loadSessionPrompts(db, manifest.platformSource, manifest.contentSessionId);
+  const rows: Array<RecoverySource & {
     id: number;
     tool_use_id: string | null;
     tool_name: string;
@@ -780,10 +865,11 @@ export function loadRecoveryReconstructionContext(
     const placeholders = chunk.map(() => '?').join(', ');
     rows.push(...db
       .prepare(`
-        SELECT id, tool_use_id, tool_name, tool_input, tool_response, prompt_number, created_at_epoch
+        SELECT id, tool_use_id, tool_name, tool_input, tool_response, prompt_number,
+               ${recoverySourceColumns(db)}, ${asMs('created_at_epoch')} AS created_at_epoch
         FROM tool_uses
         WHERE id IN (${placeholders})
-        ORDER BY prompt_number ASC, created_at_epoch ASC, id ASC
+        ORDER BY prompt_number ASC, ${asMs('created_at_epoch')} ASC, id ASC
       `)
       .all(...chunk) as typeof rows);
   }
@@ -795,7 +881,7 @@ export function loadRecoveryReconstructionContext(
   const byTurn = new Map<number, RecoveryTurnBatch>();
   for (const row of rows) {
     if (row.prompt_number === null) continue;
-    const promptText = nonBlankPrompts.get(row.prompt_number);
+    const promptText = prompts.get(row.prompt_number);
     if (!promptText) continue;
     let batch = byTurn.get(row.prompt_number);
     if (!batch) {
@@ -808,7 +894,10 @@ export function loadRecoveryReconstructionContext(
       toolName: row.tool_name,
       toolInput: boundField(row.tool_input, maxChars),
       toolResponse: boundField(row.tool_response, maxChars),
-      cwd: null,
+      cwd: row.cwd,
+      captureProject: recoveryCaptureProject(manifest.platformSource, row),
+      ...(row.agent_id ? { agentId: row.agent_id } : {}),
+      ...(row.agent_type ? { agentType: row.agent_type } : {}),
       createdAtEpoch: row.created_at_epoch,
     });
   }

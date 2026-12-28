@@ -26,7 +26,14 @@ import {
 } from './response-pacer.js';
 import { telemetryBuffer } from '../../telemetry/buffer.js';
 import { observerUsageLogFields } from '../observer-usage.js';
-import { AMBIGUOUS_QUOTA_MESSAGE, CLAUDE_LOGIN_UNREADABLE_CODE, recordObserverFailure, type ObserverQuotaReason } from '../../../shared/observer-health.js';
+import {
+  AMBIGUOUS_QUOTA_MESSAGE,
+  CLAUDE_KEYCHAIN_LOOKUP_FAILED_CODE,
+  CLAUDE_LOGIN_UNREADABLE_CODE,
+  recordObserverFailure,
+  type ObserverQuotaReason,
+} from '../../../shared/observer-health.js';
+import { MACOS_KEYCHAIN_LOOKUP_FAILED_PREFIX } from '../../../shared/oauth-token.js';
 import { explainQuotaAbort, globalRateLimitStore } from '../RateLimitStore.js';
 import {
   CODEX_CLI_SETUP_REMEDIATION,
@@ -34,6 +41,7 @@ import {
   recordCodexCliSetupRequired,
 } from '../../../shared/dependency-health.js';
 import { canCmemGatewayServe } from '../../../shared/cmem-gateway.js';
+import { sessionObserverProfileKey } from '../../../shared/observer-account.js';
 import {
   releaseQuotaProbe,
   recordAuthCooldown,
@@ -45,15 +53,20 @@ import {
 
 function scopeContextOf(session: ActiveSession): ProviderScopeContext {
   const hostCwd = getLastSessionHostCwd(session);
+  // #6996: undefined unless CLAUDE_MEM_OBSERVER_ACCOUNT=session, so the
+  // worker-wide path keeps its single Claude breaker exactly as before.
+  const claudeProfile = sessionObserverProfileKey(session);
   return {
     ...(session.observerModel ? { sessionModel: session.observerModel } : {}),
     ...(session.observerProvider ? { sessionProvider: session.observerProvider } : {}),
     ...(hostCwd ? { hostCwd } : {}),
+    ...(claudeProfile ? { claudeProfile } : {}),
   };
 }
 import {
   CmemAllowanceExhaustedError,
   CODEX_COOLDOWN_REFUSAL_CODE,
+  CODEX_LOGIN_REQUIRED_CODE,
   DEADLINE_EXCEEDED_CODE,
   PAID_SEND_BUDGET_EXHAUSTED_CODE,
   isClassified,
@@ -180,6 +193,7 @@ export async function startGeneratorWithProvider(
   // keep the session out of every automatic sweep for good.
   session.pausedReason = null;
   session.providerSwitchPending = false;
+  session.modeSwitchPending = false;
 
   if (session.abortController.signal.aborted) {
     logger.debug('SESSION', 'Resetting aborted AbortController before starting generator', {
@@ -230,6 +244,14 @@ export async function startGeneratorWithProvider(
   // Set when the catch below settled this run's failure itself. The finally
   // then leaves it alone: one failure is booked once.
   let failureBooked = false;
+  // Setup exits bypass ordinary error accounting. Count actual failed
+  // starts without reporting any error text, paths or request details.
+  const recordSetupFailure = (): void => {
+    if (disableResume) return;
+    telemetryBuffer.record('session_compressed', session.sessionDbId, {
+      provider, outcome: 'error', error_category: 'setup_required',
+    });
+  };
   // Set when the catch decided this paused session resumes on its own: at
   // once on the Anthropic plan after a cmem fallback, or after a rate limit's
   // Retry-After. The finally schedules it.
@@ -253,6 +275,7 @@ export async function startGeneratorWithProvider(
         skipGeneratorExitFinalization = true;
         session.pausedReason = 'setup_required';
         if (disableResume) session.recoveryFailureReason = 'setup_required';
+        recordSetupFailure();
         recordClaudeSetupRequired(error);
         maybeSelfHealStaleClaudeSpawn(error, source, session.sessionDbId);
         logger.warn('SESSION', 'Claude generator start requires setup; future Claude starts will be skipped until repaired', {
@@ -262,7 +285,7 @@ export async function startGeneratorWithProvider(
         });
         return;
       }
-      // The same shape for Codex: a missing CLI or ChatGPT login, or a model,
+      // The same shape for Codex: a missing CLI, or a model,
       // effort or isolation Codex refuses, fails every retry the same way, so
       // the buffered work waits behind the codex_cli gate instead of being
       // finalized. Unlike a Claude setup failure it is booked in observer-health
@@ -271,11 +294,19 @@ export async function startGeneratorWithProvider(
       // booking it again would restart the recheck window and count one outage
       // many times.
       if (provider === 'codex' && isClassified(error) && error.kind === 'setup_required') {
-        skipGeneratorExitFinalization = true;
-        session.pausedReason = 'setup_required';
+        const loginRequired = error.code === CODEX_LOGIN_REQUIRED_CODE;
+        if (loginRequired) {
+          // Keep the local setup diagnostic and its five-minute recheck, but
+          // use the normal auth exit to discard inputs and preserve receipts.
+          session.abortReason = `auth:${CODEX_LOGIN_REQUIRED_CODE}`;
+        } else {
+          skipGeneratorExitFinalization = true;
+          session.pausedReason = 'setup_required';
+        }
         if (disableResume) session.recoveryFailureReason = 'setup_required';
         if (error.code !== CODEX_COOLDOWN_REFUSAL_CODE) {
-          recordCodexCliSetupRequired(error.message, error.action);
+          if (!loginRequired) recordSetupFailure();
+          recordCodexCliSetupRequired(error.message, error.action, loginRequired);
           recordObserverFailure(provider, {
             message: error.message,
             kind: error.kind,
@@ -535,13 +566,19 @@ export async function startGeneratorWithProvider(
       // the notice says that, with the item it read, instead: /login cannot
       // help a user whose terminal is already signed in to another profile.
       const unreadableLoginReason = session.unusableClaudeLoginReason ?? null;
+      const isMacOsKeychainFailure = unreadableLoginReason?.includes(MACOS_KEYCHAIN_LOOKUP_FAILED_PREFIX) ?? false;
       if (reason === 'auth:observer_text' && provider === 'claude' && !failureBooked) {
-        recordObserverFailure(provider, unreadableLoginReason ? {
+        recordObserverFailure(provider, unreadableLoginReason ? (isMacOsKeychainFailure ? {
+          message: `claude-mem could not read your Claude Code login: ${unreadableLoginReason}`,
+          kind: 'auth_invalid',
+          code: CLAUDE_KEYCHAIN_LOOKUP_FAILED_CODE,
+          action: 'If `claude auth status` says you are logged in, run `npx claude-mem restart` so the worker regains macOS keychain access. If you are logged out, run /login',
+        } : {
           message: `claude-mem could not read your Claude Code login: ${unreadableLoginReason}`,
           kind: 'auth_invalid',
           code: CLAUDE_LOGIN_UNREADABLE_CODE,
           action: 'If `claude auth status` says you are logged out, run /login. If it says you are logged in, your terminal uses another credential profile (CLAUDE_CONFIG_DIR / CLAUDE_SECURESTORAGE_CONFIG_DIR): run `claude setup-token` and put the token in ~/.claude-mem/.env as CLAUDE_CODE_OAUTH_TOKEN',
-        } : {
+        }) : {
           message: 'Claude Code could not authenticate the observer',
           kind: 'auth_invalid',
           action: 'Run /login in Claude Code (or `claude auth login` in a terminal) to refresh the observer credentials. If you are already signed in, check the worker log for OAUTH credential-store lookup errors',
@@ -551,7 +588,7 @@ export async function startGeneratorWithProvider(
         recordObserverFailure(provider, {
           message: 'Claude Code cannot receive replies until the account verification hold is resolved',
           kind: 'auth_invalid',
-          action: 'Complete the account check in Anthropic’s Verification Portal, then retry the preserved work',
+          action: 'Complete the account check in Anthropic’s Verification Portal, then check that new work is saved',
         });
       }
       // A Claude fallback run, or a run on the quota-fallback credential,
@@ -564,7 +601,7 @@ export async function startGeneratorWithProvider(
         && (session.fallbackFrom != null || session.claudeAuthOverride != null)
         && (reason === 'auth:observer_text' || reason === 'auth:observer_org_policy' || reason === 'auth:observer_verification_hold');
       if (claudeStandInAuthBlocked) {
-        recordAuthCooldown('claude', 'Claude Code refused the fallback observer', session.observerProfile);
+        recordAuthCooldown('claude', 'Claude Code refused the fallback observer', session.observerProfile, scopeContextOf(session));
       }
       // The org-policy refusal (#4677) goes down the same preserved auth path,
       // but logging in again cannot lift it, so it carries the notice's own
@@ -645,10 +682,15 @@ export async function startGeneratorWithProvider(
       if (reason === 'overflow:recycle') {
         resumeGeneratorLater(session, 0, 'overflow-recycle', ensureGeneratorRunning);
       }
-      // A queued batch answered with neither XML nor the skip sentinel gets its
-      // one more try now, in a fresh generation; ResponseProcessor bounds it to
-      // one retry per batch, so this cannot loop.
-      if (normalizedReason === 'output_retry') {
+      // A fresh generation, including a fallback after rejected output, shares
+      // the batch's remaining sends. A spent batch is parked and never resent;
+      // only work behind it, if any, is resumed.
+      const parked = normalizedReason === 'output_retry' || reason === 'transport:response_stall'
+        ? sessionManager.parkBatchOnSpentPaidSendBudget?.(session) ?? []
+        : [];
+      const nothingLeftAfterParking = parked.length > 0
+        && sessionManager.getMessageBuffer().getPendingCount(session.sessionDbId) === 0;
+      if (normalizedReason === 'output_retry' && !nothingLeftAfterParking) {
         resumeGeneratorLater(session, 0, 'output-retry', ensureGeneratorRunning);
       }
       // A generation that kept drifting off the observation schema was ended
@@ -666,14 +708,6 @@ export async function startGeneratorWithProvider(
       // no later ingest guaranteed to pick it up. Resume after a delay, a
       // bounded number of times in a row; an answered queued-work turn resets
       // the count (#4066).
-      // The stalled prompt was a paid send of its batch (ClaudeProvider counts
-      // it): a batch whose budget is spent is parked rather than resumed, and
-      // only work behind it, if any, is.
-      const parkedOnStall = reason === 'transport:response_stall'
-        ? sessionManager.parkBatchOnSpentPaidSendBudget?.(session) ?? []
-        : [];
-      const nothingLeftAfterParking = parkedOnStall.length > 0
-        && sessionManager.getMessageBuffer().getPendingCount(session.sessionDbId) === 0;
       if (reason === 'transport:response_stall' && !nothingLeftAfterParking) {
         const { resume, attempts } = planResponseStallResume(session);
         if (!resume) {

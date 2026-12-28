@@ -216,7 +216,7 @@ describe("OpenCode V2 hook registration", () => {
     expect(tools.map(tool => tool.name)).toEqual(["claude_mem_search", "claude_mem_timeline", "claude_mem_get_observations"]);
     const tool = tools[0];
     expect(tool.name).toBe("claude_mem_search");
-    expect(typeof tool.description).toBe("string");
+    expect(tool.description).toMatch(/Search Claude-Mem first.*claude_mem_timeline.*claude_mem_get_observations/);
     // JSON Schema object with a required `query`, matching the V1 zod arg.
     const input = tool.input as { type: string; properties: Record<string, unknown>; required: string[] };
     expect(input.type).toBe("object");
@@ -603,6 +603,16 @@ describe("OpenCode V2 event bus", () => {
       cwd: "/work/project",
       platform_source: "opencode",
     });
+  });
+
+  it("omits last_assistant_message when a finished turn has no reply text", async () => {
+    const host = await start();
+    await host.call("session.prompt", { sessionID: "ses_no_reply", prompt: { text: "Long task" } });
+    host.stream.send(busEvent("session.execution.succeeded", "ses_no_reply", {}));
+
+    await until(() => worker.to("/api/sessions/summarize").length === 1);
+    const [summary] = worker.to("/api/sessions/summarize");
+    expect(Object.prototype.hasOwnProperty.call(summary.body, "last_assistant_message")).toBe(false);
   });
 
   it("summarizes when a compaction ends, and never on the deprecated session.idle", async () => {

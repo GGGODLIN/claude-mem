@@ -10,6 +10,7 @@ import { isSharedReviewValue } from './shared-review-value.mjs';
 import { isReviewStackKind } from '../../shared/review-stack.js';
 import { isReviewStackValue } from './review-stack-schema.js';
 import { PROGRESS_STATES } from './progress-states.mjs';
+import { REFRESH_STATES } from './refresh-states.mjs';
 
 const TABLES = { observation: 'observations', summary: 'session_summaries', prompt: 'user_prompts', 'work-state': 'work_state_entries' };
 const SOURCE_KINDS = { 'user-prompt': 'prompt', 'session-summary-request': 'summary', 'session-summary': 'summary', 'session-initial-request': 'session', 'work-state': 'work-state', observation: 'observation' };
@@ -144,8 +145,9 @@ export function isSharedProjectionValue(kind, key, value, deleted = false, write
     // 200: the writer's cap for ownerMove.what (request-groups.mjs validateProgress, the milestone text cap).
     && optional(value.ownerMove, move => object(move) && string(move.what, 200) && move.what.trim().length > 0 && optional(move.since, date));
   if (kind === 'story') return optional(value.narrative, narrative => string(narrative, 48000)) && list(value.preferences, preference, 100)
+    && optional(value.ruleMergePairs, pairs => list(pairs, pair => typeof pair === 'string' && /^pref_[a-f0-9]{12}:pref_[a-f0-9]{12}$/.test(pair), 20))
     && optional(value.writtenAt, date) && optional(value.generatedAt, at => date(at) || epoch(at)) && optional(value.source, source => string(source, 80));
-  if (kind === 'refresh') return value.originDeviceId === key && ['idle', 'running', 'ok', 'failed', 'waiting-for-agent'].includes(value.state)
+  if (kind === 'refresh') return value.originDeviceId === key && REFRESH_STATES.includes(value.state)
     && ['reason', 'agent', 'result'].every(key => optional(value[key], text => string(text, 12000)))
     && ['startedAt', 'finishedAt', 'checkedAt'].every(key => optional(value[key], date));
   if (kind === 'exclusion') {
@@ -347,7 +349,7 @@ export function buildSharedProjectionUpdates(database, { ledger, records = {}, v
   }
   for (const [key, ignored] of Object.entries(ledger?.groups?.ignored ?? {})) add('ignored', key, portableWorkValue(database, ignored, deviceId));
   for (const [id, progress] of Object.entries(ledger?.progress ?? {})) add('progress', id, portableWorkValue(database, pick(progress, ['groupId', 'state', 'percent', 'startedAt', 'shippedAt', 'lastActivityAt', 'summary', 'narrative', 'milestones', 'preferences', 'outcome', 'ownerMove', 'evidence', 'reviewedThrough', 'reviewedConversations', 'coercedFields', 'checkedAt', 'changedAt', 'readings', 'title']), deviceId));
-  if (ledger?.story) add('story', 'current', portableWorkValue(database, pick(ledger.story, ['narrative', 'preferences', 'writtenAt', 'generatedAt', 'source']), deviceId));
+  if (ledger?.story) add('story', 'current', portableWorkValue(database, pick(ledger.story, ['narrative', 'preferences', 'ruleMergePairs', 'writtenAt', 'generatedAt', 'source']), deviceId));
   if (ledger?.refresh) {
     const fields = ['state', 'reason', 'agent', 'result', 'startedAt', 'finishedAt', 'checkedAt'];
     add('refresh', deviceId, { originDeviceId: deviceId, ...Object.fromEntries(fields.filter(key => ledger.refresh[key] !== undefined).map(key => [key, ledger.refresh[key]])) });

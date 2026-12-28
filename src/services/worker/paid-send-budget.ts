@@ -41,6 +41,22 @@ export class PaidSendBudget {
   recordPaidSend(): void {
     this.paidSendsSpent += 1;
   }
+
+  /**
+   * Count the attempt before dispatch. Concurrent field compressions share a
+   * recovery budget, and a request can outlive the field deadline.
+   * Only a confirmed refusal or rejection can return this particular send.
+   */
+  reservePaidSend(): (() => void) | undefined {
+    if (!this.hasRemainingPaidSend()) return undefined;
+    this.recordPaidSend();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.paidSendsSpent -= 1;
+    };
+  }
 }
 
 /**
@@ -65,4 +81,14 @@ export function paidSendBudgetForClaimedBatch(session: ActiveSession): PaidSendB
     session.paidSendBudget.batchMessageIds.add(messageId);
   }
   return session.paidSendBudget;
+}
+
+/**
+ * Whether the claimed batch may not be sent again. A live batch only: a
+ * transient recovery run spends one budget over many batches and reports its
+ * own end.
+ */
+export function isClaimedBatchOutOfPaidSends(session: ActiveSession): boolean {
+  return !session.fixedPaidSendBudget
+    && paidSendBudgetForClaimedBatch(session)?.hasRemainingPaidSend() === false;
 }

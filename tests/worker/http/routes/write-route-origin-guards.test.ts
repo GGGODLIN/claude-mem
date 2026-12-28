@@ -287,7 +287,7 @@ describe('POST /api/corpus* origin guard', () => {
       expect(jsonSpy).toHaveBeenCalledWith(expect.objectContaining({ name: 'acme' }));
     }
     expect(build).toHaveBeenCalledTimes(2);
-    expect(build).toHaveBeenLastCalledWith('acme', '', expect.objectContaining({ types: ['feature'] }));
+    expect(build).toHaveBeenLastCalledWith('acme', '', expect.objectContaining({ types: ['feature'] }), { writeFile: false });
   });
 
   for (const [path, body] of endpoints.slice(1)) {
@@ -486,7 +486,7 @@ describe('POST /api/import origin guard', () => {
     const getSessionStore = mock(() => store);
     const routes = new DataRoutes(
       null as any,
-      { getSessionStore, getChromaSync: mock(() => null) } as any,
+      { getSessionStore } as any,
       null as any,
       null as any,
       null as any,
@@ -617,7 +617,6 @@ function stubIngestDbManager() {
     dbManager: {
       getSessionStore,
       getCloudSync: () => null,
-      getChromaSync: () => null,
     } as any,
     getSessionStore,
   };
@@ -690,7 +689,6 @@ function stubSaveDbManager() {
     dbManager: {
       getSessionStore,
       getCloudSync: () => null,
-      getChromaSync: () => null,
     } as any,
     getSessionStore,
   };

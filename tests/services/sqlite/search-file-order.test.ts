@@ -1,7 +1,8 @@
-import { afterEach, expect, it } from 'bun:test';
+import { afterEach, expect, it, spyOn } from 'bun:test';
 import { SessionStore } from '../../../src/services/sqlite/SessionStore.js';
 import { SessionSearch } from '../../../src/services/sqlite/SessionSearch.js';
 import { SearchOrchestrator } from '../../../src/services/worker/search/SearchOrchestrator.js';
+import { fixedVectorSearch, rankedHits } from '../../helpers/vector-search.js';
 
 let store: SessionStore;
 afterEach(() => store?.close());
@@ -57,4 +58,35 @@ it('paginates direct folder children across mixed separators and breaks timestam
   expect(start.sessions.map(row => row.id)).toEqual([second.summary]);
   expect(next.observations.map(row => row.id)).toEqual([first.observation]);
   expect(next.sessions.map(row => row.id)).toEqual([first.summary]);
+});
+
+it.each([false, true])('ranks file matches by ID and hydrates only the requested page (folder=%s)', async isFolder => {
+  store = new SessionStore(':memory:');
+  const search = new SessionSearch(store.db);
+  const first = seed(1000);
+  seed(2000);
+  const third = seed(3000);
+  const nested = seed(4000);
+  store.db.run('UPDATE observations SET files_read = ? WHERE id = ?', ['["src/nested/file.ts"]', nested.observation]);
+  const vectors = fixedVectorSearch(rankedHits('observation', [nested.observation, first.observation, third.observation]));
+  const orchestrator = new SearchOrchestrator(search, store, vectors);
+  const prepare = spyOn(store.db, 'prepare');
+  const hydrate = spyOn(store, 'getObservationsByIds');
+  try {
+    const page = await orchestrator.findByFile(isFolder ? 'src' : 'src/file.ts', {
+      project: 'ordered-project', isFolder, orderBy: 'relevance', limit: 1, offset: 1,
+    });
+    expect(page.observations.map(row => row.id)).toEqual([third.observation]);
+    expect(page.observations[0].narrative).toBe('ordered-3000');
+    expect(page.sessions.map(row => row.id)).toEqual([third.summary]);
+    const fullObservationReads = prepare.mock.calls
+      .filter(([sql]) => /SELECT o\.\*/.test(sql))
+      .map(([sql]) => sql);
+    expect(fullObservationReads).toHaveLength(1);
+    expect(fullObservationReads[0]).toContain('o.id IN (SELECT value FROM json_each(?))');
+    expect(hydrate.mock.calls.map(([ids]) => ids)).toEqual([[third.observation]]);
+  } finally {
+    hydrate.mockRestore();
+    prepare.mockRestore();
+  }
 });

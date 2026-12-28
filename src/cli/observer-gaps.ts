@@ -13,6 +13,7 @@
 import { Database } from 'bun:sqlite';
 import { existsSync } from 'fs';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../shared/SettingsDefaultsManager.js';
+import { localApiTokenHeadersFor } from '../shared/local-api-token.js';
 import { formatHostForUrl } from '../shared/worker-url.js';
 import { paths } from '../shared/paths.js';
 import { logger } from '../utils/logger.js';
@@ -29,6 +30,7 @@ import {
   RECOVERY_RUN_STATUS_LABELS,
   type RecoveryRunSnapshot,
 } from '../services/worker/observer-recovery.js';
+import { gapsQuerySchema, type GapsQuery } from '../services/worker/observer-gaps-query.js';
 
 /** Balances CLI poll responsiveness against loopback traffic; clamped to [1, RECOVERY_POLL_TIMEOUT_MS] when overridden. */
 export const RECOVERY_POLL_INTERVAL_MS = 500;
@@ -48,96 +50,247 @@ export interface ObserverCommandDeps {
   pollTimeoutMs?: number;
 }
 
-interface ParsedGapsArgs {
-  json: boolean;
-  platformSource?: string;
-  project?: string;
-  sessionId?: string;
-  sinceEpochMs?: number;
-  limit?: number;
-}
+type ParsedGapsArgs =
+  | { help: true }
+  | ({ help: false; json: boolean } & GapsQuery);
 
+const GAPS_USAGE = 'Usage: claude-mem observer gaps [--json] [--source <platform>] [--project <name>] [--session <id>] [--since-ms <epochMs>] [--limit <n>]';
+
+/** Each value option and the GET /api/observer/gaps query field it fills. */
+const GAPS_VALUE_OPTIONS: Record<string, keyof GapsQuery> = {
+  '--source': 'platformSource',
+  '--project': 'project',
+  '--session': 'sessionId',
+  '--since-ms': 'sinceEpochMs',
+  '--limit': 'limit',
+};
+
+/**
+ * Reads `--json`, `--help`/`-h`, a trailing `--`, and `--name value` or
+ * `--name=value` for each value option, taking the value verbatim even when it
+ * starts with `-`. Throws
+ * on anything else, on a value option given twice or given no value, and on a
+ * value GET /api/observer/gaps refuses: the route's own schema judges the
+ * values, so the CLI never prints an unfiltered report the route would refuse.
+ */
 function parseGapsArgs(args: string[]): ParsedGapsArgs {
-  const out: ParsedGapsArgs = { json: false };
+  let json = false;
+  const raw: Partial<Record<keyof GapsQuery, string>> = {};
+  const optionOf: Partial<Record<keyof GapsQuery, string>> = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--json') {
-      out.json = true;
-    } else if (arg === '--source' && i + 1 < args.length) {
-      out.platformSource = args[i + 1];
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--project' && i + 1 < args.length) {
-      out.project = args[i + 1];
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--session' && i + 1 < args.length) {
-      out.sessionId = args[i + 1];
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--since-ms' && i + 1 < args.length) {
-      const n = Number(args[i + 1]);
-      if (Number.isFinite(n) && n >= 0) out.sinceEpochMs = Math.floor(n);
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--limit' && i + 1 < args.length) {
-      const n = Number(args[i + 1]);
-      if (Number.isFinite(n) && n >= 1) out.limit = Math.min(500, Math.floor(n));
-      i = Math.min(i + 1, args.length);
+      json = true;
+      continue;
     }
+    if (arg === '--') {
+      // End of options: nothing may follow, since the command takes no positional arguments.
+      if (i + 1 < args.length) throw new Error(`Unexpected argument: ${args[i + 1]}`);
+      break;
+    }
+    const eq = arg.indexOf('=');
+    const option = arg.startsWith('--') && eq > 2 ? arg.slice(0, eq) : arg;
+    const field = Object.hasOwn(GAPS_VALUE_OPTIONS, option) ? GAPS_VALUE_OPTIONS[option] : undefined;
+    if (!field) {
+      if (option === '--json') throw new Error('Option --json takes no value.');
+      throw new Error(arg.startsWith('-') ? `Unknown option: ${option}` : `Unexpected argument: ${arg}`);
+    }
+    let value: string;
+    if (option !== arg) {
+      value = arg.slice(eq + 1);
+    } else if (i + 1 < args.length) {
+      value = args[++i];
+    } else {
+      throw new Error(`Option ${option} needs a value.`);
+    }
+    if (raw[field] !== undefined) throw new Error(`Option ${option} is given more than once.`);
+    raw[field] = value;
+    optionOf[field] = option;
   }
-  return out;
+  const result = gapsQuerySchema.safeParse(raw);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    const field = issue.path[0] as keyof GapsQuery;
+    throw new Error(`Invalid ${optionOf[field]} value ${JSON.stringify(raw[field])}: ${issue.message}`);
+  }
+  return { help: false, json, ...result.data };
 }
 
-interface ParsedRecoverArgs {
-  session?: string;
-  platform: string;
-  fromPrompt?: number;
-  toPrompt?: number;
-  maxPaidSends?: number;
-  yes: boolean;
-  json: boolean;
+export type ParsedRecoverArgs =
+  | { help: true }
+  | {
+      help: false;
+      session: string;
+      platform: string;
+      fromPrompt?: number;
+      toPrompt?: number;
+      maxPaidSends?: number;
+      yes: boolean;
+      json: boolean;
+    };
+
+const RECOVER_USAGE = 'Usage: claude-mem observer recover --session <id> [--platform <src>] [--from <prompt>] [--to <prompt>] [--max-paid-sends <N>] [--yes] [--json]';
+
+type RecoverValueField = 'session' | 'platform' | 'fromPrompt' | 'toPrompt' | 'maxPaidSends';
+
+const RECOVER_VALUE_OPTIONS: Record<string, RecoverValueField> = {
+  '--session': 'session',
+  '--platform': 'platform',
+  '--source': 'platform',
+  '--from': 'fromPrompt',
+  '--to': 'toPrompt',
+  '--max-paid-sends': 'maxPaidSends',
+};
+
+const RECOVER_BOOLEAN_OPTIONS = new Set(['--yes', '--json', '--help']);
+const RECOVER_SESSION_MAX_LENGTH = 200;
+const RECOVER_PLATFORM_MAX_LENGTH = 64;
+
+function parseRecoverIntOption(option: string, raw: string, min: number, max?: number): number {
+  const rangeText = max !== undefined ? `between ${min} and ${max}` : `>= ${min}`;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid ${option} value ${JSON.stringify(raw)}: expected an integer ${rangeText}.`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    throw new Error(`Invalid ${option} value ${JSON.stringify(raw)}: expected an integer ${rangeText}.`);
+  }
+  return value;
 }
 
-function parseRecoverArgs(args: string[]): ParsedRecoverArgs {
-  const out: ParsedRecoverArgs = { platform: 'claude-code', yes: false, json: false };
+function parseRecoverStringOption(option: string, raw: string, maxLength: number): string {
+  if (raw.length < 1) {
+    throw new Error(`Invalid ${option} value ${JSON.stringify(raw)}: must not be empty.`);
+  }
+  if (raw.length > maxLength) {
+    throw new Error(`Invalid ${option} value ${JSON.stringify(raw)}: must be at most ${maxLength} characters.`);
+  }
+  return raw;
+}
+
+/**
+ * Reads `--yes`, `--json`, `--help`/`-h`, a trailing `--`, and `--name value`
+ * or `--name=value` for each recovery option. Rejects unknown options,
+ * positional arguments, duplicate options, missing values (including another
+ * `--flag` or `-h` immediately after a space-separated value option), and
+ * values outside the recovery preview schema bounds before contacting the
+ * worker.
+ */
+export function parseRecoverArgs(args: string[]): ParsedRecoverArgs {
+  let yes = false;
+  let json = false;
+  const raw: Partial<Record<RecoverValueField, string>> = {};
+  const optionOf: Partial<Record<RecoverValueField, string>> = {};
+
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--yes') {
-      out.yes = true;
-    } else if (arg === '--json') {
-      out.json = true;
-    } else if (arg === '--session' && i + 1 < args.length) {
-      out.session = args[i + 1];
-      i = Math.min(i + 1, args.length);
-    } else if ((arg === '--platform' || arg === '--source') && i + 1 < args.length) {
-      out.platform = args[i + 1];
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--from' && i + 1 < args.length) {
-      const n = Number(args[i + 1]);
-      if (Number.isFinite(n) && n >= 0) out.fromPrompt = Math.floor(n);
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--to' && i + 1 < args.length) {
-      const n = Number(args[i + 1]);
-      if (Number.isFinite(n) && n >= 0) out.toPrompt = Math.floor(n);
-      i = Math.min(i + 1, args.length);
-    } else if (arg === '--max-paid-sends' && i + 1 < args.length) {
-      const n = Math.min(HARD_CAP_RECOVERY_MAX_PAID_SENDS, Number(args[i + 1]));
-      if (Number.isFinite(n)) {
-        out.maxPaidSends = Math.max(1, Math.floor(n));
-      }
-      i = Math.min(i + 1, args.length);
+      yes = true;
+      continue;
     }
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    if (arg === '--') {
+      if (i + 1 < args.length) throw new Error(`Unexpected argument: ${args[i + 1]}`);
+      break;
+    }
+    const eq = arg.indexOf('=');
+    const option = arg.startsWith('--') && eq > 2 ? arg.slice(0, eq) : arg;
+    const field = Object.hasOwn(RECOVER_VALUE_OPTIONS, option) ? RECOVER_VALUE_OPTIONS[option] : undefined;
+    if (!field) {
+      if (option !== arg && RECOVER_BOOLEAN_OPTIONS.has(option)) {
+        throw new Error(`Option ${option} takes no value.`);
+      }
+      throw new Error(arg.startsWith('-') ? `Unknown option: ${option}` : `Unexpected argument: ${arg}`);
+    }
+    let value: string;
+    if (option !== arg) {
+      value = arg.slice(eq + 1);
+    } else {
+      const next = args[i + 1];
+      if (next === undefined || next === '-h' || next.startsWith('--')) {
+        throw new Error(`Option ${option} needs a value.`);
+      }
+      value = next;
+      i += 1;
+    }
+    if (raw[field] !== undefined) {
+      const previous = optionOf[field];
+      if (previous && previous !== option) {
+        throw new Error(`Option ${option} cannot be combined with ${previous}.`);
+      }
+      throw new Error(`Option ${option} is given more than once.`);
+    }
+    raw[field] = value;
+    optionOf[field] = option;
   }
-  return out;
+
+  if (raw.session === undefined) {
+    throw new Error('Missing required flag --session <id>.');
+  }
+  const session = parseRecoverStringOption(optionOf.session ?? '--session', raw.session, RECOVER_SESSION_MAX_LENGTH);
+  const platform = raw.platform !== undefined
+    ? parseRecoverStringOption(optionOf.platform ?? '--platform', raw.platform, RECOVER_PLATFORM_MAX_LENGTH)
+    : 'claude-code';
+  const fromPrompt = raw.fromPrompt !== undefined
+    ? parseRecoverIntOption(optionOf.fromPrompt ?? '--from', raw.fromPrompt, 0)
+    : undefined;
+  const toPrompt = raw.toPrompt !== undefined
+    ? parseRecoverIntOption(optionOf.toPrompt ?? '--to', raw.toPrompt, 0)
+    : undefined;
+  if (fromPrompt !== undefined && toPrompt !== undefined && fromPrompt > toPrompt) {
+    throw new Error(`Invalid --from/--to range: --from (${fromPrompt}) cannot be greater than --to (${toPrompt}).`);
+  }
+  const maxPaidSends = raw.maxPaidSends !== undefined
+    ? parseRecoverIntOption(optionOf.maxPaidSends ?? '--max-paid-sends', raw.maxPaidSends, 1, HARD_CAP_RECOVERY_MAX_PAID_SENDS)
+    : undefined;
+
+  return {
+    help: false,
+    session,
+    platform,
+    ...(fromPrompt !== undefined ? { fromPrompt } : {}),
+    ...(toPrompt !== undefined ? { toPrompt } : {}),
+    ...(maxPaidSends !== undefined ? { maxPaidSends } : {}),
+    yes,
+    json,
+  };
 }
 
 async function runRecoverSubcommand(args: string[], deps: ObserverCommandDeps): Promise<number> {
-  const parsed = parseRecoverArgs(args);
-  if (!parsed.session) {
-    process.stderr.write('Missing required flag --session <id>.\nUsage: claude-mem observer recover --session <id> [--platform <src>] [--from <prompt>] [--to <prompt>] [--max-paid-sends <N>] [--yes] [--json]\n');
+  let parsed: ParsedRecoverArgs;
+  try {
+    parsed = parseRecoverArgs(args);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${RECOVER_USAGE}\n`);
     return 1;
+  }
+  if (parsed.help) {
+    process.stdout.write(`${RECOVER_USAGE}\n`);
+    return 0;
   }
 
   const settingsPath = deps.settingsPath ?? paths.settings();
   const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
-  const workerBaseUrl = (deps.workerBaseUrl ?? `http://${formatHostForUrl(settings.CLAUDE_MEM_WORKER_HOST)}:${settings.CLAUDE_MEM_WORKER_PORT}`).replace(/\/+$/, '');
+  const localOrigin = `http://${formatHostForUrl(settings.CLAUDE_MEM_WORKER_HOST)}:${settings.CLAUDE_MEM_WORKER_PORT}`;
+  const workerBaseUrl = (deps.workerBaseUrl ?? localOrigin).replace(/\/+$/, '');
+  const fileSettings = SettingsDefaultsManager.loadFromFile(settingsPath, false, { readOnly: true });
+  let authHeaders: Record<string, string> = {};
+  try {
+    authHeaders = localApiTokenHeadersFor({
+      token: fileSettings.CLAUDE_MEM_LOCAL_API_TOKEN,
+      workerOrigin: new URL(workerBaseUrl).origin,
+      localOrigin: new URL(localOrigin).origin,
+      configuredHost: settings.CLAUDE_MEM_WORKER_HOST,
+      remoteTokenHost: fileSettings.CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST,
+    });
+  } catch {
+    // Malformed workerBaseUrl fails in fetch below without sending credentials.
+  }
   const pollIntervalMs = Math.max(1, Math.min(deps.pollIntervalMs ?? RECOVERY_POLL_INTERVAL_MS, RECOVERY_POLL_TIMEOUT_MS));
   const pollTimeoutMs = Math.max(1, Math.min(deps.pollTimeoutMs ?? RECOVERY_POLL_TIMEOUT_MS, 600_000));
 
@@ -153,7 +306,7 @@ async function runRecoverSubcommand(args: string[], deps: ObserverCommandDeps): 
   try {
     const res = await fetch(`${workerBaseUrl}/api/observer/recovery/preview`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(requestBody),
     });
     if (!res.ok) {
@@ -188,7 +341,7 @@ async function runRecoverSubcommand(args: string[], deps: ObserverCommandDeps): 
   try {
     const res = await fetch(`${workerBaseUrl}/api/observer/recovery/start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ ...requestBody, previewToken: preview.previewToken }),
     });
     if (!res.ok) {
@@ -223,7 +376,10 @@ async function runRecoverSubcommand(args: string[], deps: ObserverCommandDeps): 
     }
     await new Promise<void>((resolve) => { setTimeout(resolve, Math.min(pollIntervalMs, pollTimeoutMs)); });
     try {
-      const res = await fetch(`${workerBaseUrl}/api/observer/recovery/${encodeURIComponent(run.runId)}`);
+      const res = await fetch(
+        `${workerBaseUrl}/api/observer/recovery/${encodeURIComponent(run.runId)}`,
+        Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : undefined,
+      );
       if (!res.ok) {
         process.stderr.write(`Observer recovery status poll failed (HTTP ${res.status}).\n`);
         return 1;
@@ -252,15 +408,33 @@ export async function runObserverCommand(
   args: string[],
   deps: ObserverCommandDeps = {},
 ): Promise<number> {
+  if (subcommand === 'backfill-titans') {
+    const { runObserverTitans } = await import('./observer-titans.js');
+    return runObserverTitans(args, deps);
+  }
+  if (subcommand === 'dream') {
+    const { runObserverDream } = await import('./observer-dream.js');
+    return runObserverDream(args, deps);
+  }
   if (subcommand === 'recover') {
     return runRecoverSubcommand(args, deps);
   }
   if (subcommand !== 'gaps') {
-    process.stderr.write(`Unknown observer subcommand: ${subcommand ?? '(none)'}\nUsage: claude-mem observer <gaps|recover> ...\n`);
+    process.stderr.write(`Unknown observer subcommand: ${subcommand ?? '(none)'}\nUsage: claude-mem observer <gaps|recover|dream|backfill-titans> ...\n`);
     return 1;
   }
 
-  const parsed = parseGapsArgs(args);
+  let parsed: ParsedGapsArgs;
+  try {
+    parsed = parseGapsArgs(args);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${GAPS_USAGE}\n`);
+    return 1;
+  }
+  if (parsed.help) {
+    process.stdout.write(`${GAPS_USAGE}\n`);
+    return 0;
+  }
   const dbPath = deps.dbPath ?? paths.database();
   const settingsPath = deps.settingsPath ?? paths.settings();
   const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
@@ -282,6 +456,8 @@ export async function runObserverCommand(
       const report = inspectSessionObserverCoverage(db, settings, {
         platformSource: parsed.platformSource ?? 'claude-code',
         contentSessionId: parsed.sessionId,
+        ...(parsed.project ? { project: parsed.project } : {}),
+        ...(parsed.sinceEpochMs !== undefined ? { sinceEpochMs: parsed.sinceEpochMs } : {}),
         ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
       });
       if (parsed.json) {

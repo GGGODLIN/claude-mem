@@ -34,13 +34,15 @@ const TEMP_FOLDERS = [...new Set([resolve(tmpdir()), realpathOrSelf(resolve(tmpd
 const HOME = homedir();
 /** Projects named after the temp folder ("T" on macOS) came from the temp folder itself. */
 const TEMP_PROJECT_NAMES = new Set(TEMP_FOLDERS.map((folder) => basename(folder)).filter((name) => name && name !== 'tmp'));
+// Windows paths compare without case and with either slash: hosts record one folder as `C:\app`, `c:\app` or `C:/app`.
+const pathKey = (path) => process.platform === 'win32' ? path.replaceAll('/', '\\').toLowerCase() : path;
 const CODEX_SCRATCH = /[/\\]Documents[/\\]Codex[/\\]\d{4}-\d{2}-\d{2}(?:[/\\]|$)/;
 
 export function isAgentScratchFolder(folder) {
   if (typeof folder !== 'string' || !folder) return false;
   if (CODEX_SCRATCH.test(folder)) return true;
-  const absolute = resolve(folder);
-  return TEMP_FOLDERS.some((temp) => absolute === temp || absolute.startsWith(`${temp}${sep}`));
+  const absolute = pathKey(resolve(folder));
+  return TEMP_FOLDERS.map(pathKey).some((temp) => absolute === temp || absolute.startsWith(`${temp}${sep}`));
 }
 
 /** The git checkout holding `path` (a `.git` folder or worktree file), or null. */
@@ -62,8 +64,8 @@ export function repoRootOf(path, repoRootCache = new Map()) {
 // A path starts with `/`, `~/` or, on Windows, a drive (`C:\`, `C:/`, `~\`).
 const PATH_START = /(?:^|[\s"'`=:(])((?:~[/\\]|\/|[A-Za-z]:[/\\])[^\n\r"'`;|&<>()]*)/g;
 // Agent tool and config folders (plugin marketplace clones, skills) are not the work's project.
-const AGENT_HOMES = ['.claude', '.codex', '.gemini', '.claude-mem', '.cursor'].map((name) => join(HOME, name));
-const isAgentHome = (path) => AGENT_HOMES.some((home) => path === home || path.startsWith(`${home}/`) || path.startsWith(`${home}\\`));
+const AGENT_HOMES = ['.claude', '.codex', '.gemini', '.claude-mem', '.cursor'].map((name) => pathKey(join(HOME, name)));
+const isAgentHome = (path) => AGENT_HOMES.some((home) => pathKey(path) === home || pathKey(path).startsWith(`${home}/`) || pathKey(path).startsWith(`${home}\\`));
 /** Absolute on this platform: `/…` everywhere, and a drive path (`C:\…`) on Windows. */
 const isAbsoluteOn = (path, platform) => (
   (path.startsWith('/') && !path.startsWith('//') && !(platform === 'win32' && path.startsWith('/\\')))
@@ -73,20 +75,24 @@ const isAbsoluteOn = (path, platform) => (
 export function pathsIn(toolInput, platform = process.platform) {
   let parsed = toolInput;
   if (typeof toolInput === 'string') { try { parsed = JSON.parse(toolInput); } catch { parsed = toolInput; } }
-  const strings = [];
-  const walk = (value) => {
-    if (typeof value === 'string') strings.push(value);
-    else if (Array.isArray(value)) value.forEach(walk);
-    else if (value && typeof value === 'object') Object.values(value).forEach(walk);
-  };
-  walk(parsed);
   const paths = [];
-  for (const text of strings) for (const match of text.matchAll(PATH_START)) {
-    const raw = match[1].trim();
+  const addPath = (text) => {
+    const raw = text.trim();
     const path = raw.startsWith('~/') || (platform === 'win32' && raw.startsWith('~\\')) ? join(HOME, raw.slice(2)) : raw;
     // Only absolute paths: a relative one would resolve against this process's folder.
     if (path.length > 1 && isAbsoluteOn(path, platform) && !isAgentHome(path)) paths.push(path);
-  }
+  };
+  const walk = (value, key) => {
+    if (typeof value === 'string') {
+      // A structured path can contain shell delimiters such as & and parentheses.
+      if (key === 'file_path' || key === 'path' || key === 'cwd') addPath(value);
+      else for (const match of value.matchAll(PATH_START)) addPath(match[1]);
+    } else if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === 'object') {
+      for (const [name, child] of Object.entries(value)) walk(child, name);
+    }
+  };
+  walk(parsed);
   return paths;
 }
 
@@ -133,8 +139,8 @@ function safeAll(database, sql, params) {
   catch (error) { if (/no such (table|column)/i.test(String(error.message))) return null; throw error; }
 }
 
-// Derived projects stay until the session records another tool call.
-const derivedCache = new Map();
+// Derived projects stay per database until the session records another tool call.
+const derivedCaches = new WeakMap();
 const TOOL_SAMPLE = 400;
 
 /** sessionId → derived project, for the given sessions that need one. Stored rows are not changed. */
@@ -168,6 +174,11 @@ export function deriveSessionProjects(database, sessions) {
   for (let index = 0; index < needIds.length; index += 500) {
     const chunk = needIds.slice(index, index + 500);
     for (const row of safeAll(database, `SELECT session_db_id, MAX(id) AS head FROM tool_uses WHERE session_db_id IN (${chunk.map(() => '?').join(',')}) GROUP BY session_db_id`, chunk) ?? []) heads.set(row.session_db_id, row.head);
+  }
+  let derivedCache = derivedCaches.get(database);
+  if (!derivedCache) {
+    derivedCache = new Map();
+    derivedCaches.set(database, derivedCache);
   }
   for (const id of needIds) {
     const head = heads.get(id) ?? 0;

@@ -3,6 +3,7 @@ import { projectScopeSql, scopedProjects } from './project-read-keys.js';
 
 export interface SearchProjectScope {
   project?: string;
+  /** The same expanded read keys for observations, summaries and prompts. */
   projects?: string[];
   viewerSearch?: boolean;
 }

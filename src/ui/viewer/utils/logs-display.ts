@@ -11,9 +11,9 @@ export type LogLevel = (typeof LOG_LEVEL_KEYS)[number];
 
 /**
  * The components with a choice of their own under "Filter". The logger has more
- * components than this; every other one (QUEUE, INGEST, CHROMA_SYNC, …) is filtered by OTHER.
+ * components than this; every other one (QUEUE, INGEST, …) is filtered by OTHER.
  */
-export const LOG_COMPONENT_KEYS = ['HOOK', 'WORKER', 'SDK', 'PARSER', 'DB', 'SYSTEM', 'HTTP', 'SESSION', 'CHROMA', 'OTHER'] as const;
+export const LOG_COMPONENT_KEYS = ['HOOK', 'WORKER', 'SDK', 'PARSER', 'DB', 'SYSTEM', 'HTTP', 'SESSION', 'OTHER'] as const;
 export type LogComponent = (typeof LOG_COMPONENT_KEYS)[number];
 
 const LISTED_COMPONENTS = new Set<string>(LOG_COMPONENT_KEYS);
@@ -58,7 +58,7 @@ export function parseLogText(text: string): ParsedLogLine[] {
   const seen = new Map<string, number>();
   let record: ParsedLogLine | undefined;
   let offset = 0;
-  return text.split('\n').map((raw, index) => {
+  return text.split(/\r?\n/).map((raw, index) => {
     const match = RECORD_PATTERN.exec(raw);
     let line: ParsedLogLine;
     if (match) {

@@ -8,6 +8,7 @@ import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
 import { logger } from '../../../../utils/logger.js';
 import {
   buildRecoveryManifest,
+  coverageSessionKey,
   HARD_CAP_RECOVERY_MAX_PAID_SENDS,
   inspectSessionObserverCoverage,
   summarizeObserverGaps,
@@ -16,17 +17,9 @@ import type { DatabaseManager } from '../../DatabaseManager.js';
 import type { SessionManager } from '../../SessionManager.js';
 import type { ObserverRecoveryRunner } from '../../observer-recovery.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
+import { gapsQuerySchema } from '../../observer-gaps-query.js';
+import { backfillOptions, type TitansBackfill } from '../../../history-import/titans-backfill.js';
 import { requireRecoveryLocal } from './SyncRecoveryRoutes.js';
-
-const gapsQuerySchema = z.object({
-  platformSource: z.string().min(1).max(64).optional(),
-  project: z.string().min(1).max(512).optional(),
-  sessionId: z.string().min(1).max(200).optional(),
-  sinceEpochMs: z.coerce.number().int().min(0).optional(),
-  fromPrompt: z.coerce.number().int().min(0).optional(),
-  toPrompt: z.coerce.number().int().min(0).optional(),
-  limit: z.coerce.number().int().min(1).max(500).optional(),
-}).strict();
 
 // Request fields are length-bounded so a malformed body cannot allocate
 // unbounded strings; recovery run ids are worker-generated UUIDs.
@@ -49,29 +42,51 @@ export class ObserverCoverageRoutes extends BaseRouteHandler {
     private readonly dbManager: DatabaseManager,
     private readonly sessionManager?: SessionManager,
     protected readonly recoveryRunner?: ObserverRecoveryRunner,
+    private readonly titans?: TitansBackfill,
   ) {
     super();
   }
 
   setupRoutes(app: express.Application): void {
     // Register static routes BEFORE parameterized /:id route.
+    app.post('/api/observer/backfill-titans', requireRecoveryLocal, this.wrapHandler(this.handleTitans.bind(this)));
     app.get('/api/observer/gaps', requireRecoveryLocal, this.wrapHandler(this.handleGetGaps.bind(this)));
     app.post('/api/observer/recovery/preview', requireRecoveryLocal, this.wrapHandler(this.handleRecoveryPreview.bind(this)));
     app.post('/api/observer/recovery/start', requireRecoveryLocal, this.wrapHandler(this.handleRecoveryStart.bind(this)));
     app.get('/api/observer/recovery/:id', requireRecoveryLocal, this.wrapHandler(this.handleGetRecoveryRun.bind(this)));
   }
 
-  protected collectInFlightToolUseIds(): Set<string> {
-    const ids = new Set<string>();
-    if (!this.sessionManager) return ids;
+  private async handleTitans(req: Request, res: Response): Promise<void> {
+    const parsed = backfillOptions.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid TITANS backfill options.' }); return; }
+    if (!this.titans) { res.status(503).json({ error: 'TITANS backfill unavailable.' }); return; }
+    res.type('application/x-ndjson');
+    res.flushHeaders();
+    try {
+      const result = await this.titans.run(parsed.data, () => res.destroyed, progress => {
+        res.write(JSON.stringify({ progress }) + '\n');
+      });
+      res.end(JSON.stringify({ result }) + '\n');
+    } catch {
+      // Provider errors can contain transcript text. Do not echo them.
+      res.end(JSON.stringify({ error: 'TITANS stopped. Check capture settings, concurrent runs and model availability.' }) + '\n');
+    }
+  }
+
+  protected collectInFlightToolUseIds(): Map<string, Set<string>> {
+    const bySession = new Map<string, Set<string>>();
+    if (!this.sessionManager) return bySession;
     const buffer = this.sessionManager.getMessageBuffer();
     for (const session of this.sessionManager.getActiveSessions()) {
       if (!session.claimedMessageIds?.length) continue;
+      const key = coverageSessionKey(session.platformSource, session.contentSessionId);
+      const ids = bySession.get(key) ?? new Set<string>();
       for (const msg of buffer.getMessagesByIds(session.sessionDbId, session.claimedMessageIds)) {
         if (msg.toolUseId) ids.add(msg.toolUseId);
       }
+      if (ids.size) bySession.set(key, ids);
     }
-    return ids;
+    return bySession;
   }
 
   private handleGetGaps(req: Request, res: Response): void {
@@ -91,6 +106,8 @@ export class ObserverCoverageRoutes extends BaseRouteHandler {
         const report = inspectSessionObserverCoverage(store.db, settings, {
           platformSource: q.platformSource ?? 'claude-code',
           contentSessionId: q.sessionId,
+          ...(q.project ? { project: q.project } : {}),
+          ...(q.sinceEpochMs !== undefined ? { sinceEpochMs: q.sinceEpochMs } : {}),
           ...(q.fromPrompt !== undefined ? { fromPrompt: q.fromPrompt } : {}),
           ...(q.toPrompt !== undefined ? { toPrompt: q.toPrompt } : {}),
           ...(q.limit !== undefined ? { limit: q.limit } : {}),
